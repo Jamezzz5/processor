@@ -138,11 +138,13 @@ class DcApi(object):
         self.report_id_dict = {}
         self.vendor_dict = {}
         self.campaign_dict = {}
+        self.site_campaign_dict = {}
         self.path_report = False
         self.path_all_interactions = False
         self.path_only = False
         self.path_activities = []
         self.pull_reach = True
+        self.reach_label = utl.multi_campaign_label
 
     def input_config(self, config):
         if str(config) == 'nan':
@@ -269,9 +271,9 @@ class DcApi(object):
         is added, since one instance pulls every DCM card in a run and an
         appended class list carried the dimension into every later card.
         Any path field turns the path report on and only adds a report,
-        and No Reach only drops reports, so on their own they leave the
-        card's dates as they are where any other field moves the reports
-        to a relative range.
+        and No Reach and a reach label only steer the reach rows, so on
+        their own they leave the card's dates as they are where any
+        other field moves the reports to a relative range.
 
         :param sd: The card's start date
         :param ed: The card's end date
@@ -289,14 +291,15 @@ class DcApi(object):
         path_fields = [x for x in fields
                        if x in toggles or x.startswith(prefix)]
         self.pull_reach = utl.pull_reach(fields)
-        fields = [x for x in fields
-                  if x not in path_fields and x != utl.no_reach_field]
+        self.reach_label = utl.reach_label(fields)
+        fields = utl.report_fields(
+            [x for x in fields if x not in path_fields])
         self.path_report = bool(path_fields)
         self.path_all_interactions = self.path_all_field in path_fields
         self.path_only = self.path_only_field in path_fields
         self.path_activities = [x[len(prefix):] for x in path_fields
                                 if x.startswith(prefix)]
-        if fields and fields != ['nan']:
+        if fields:
             self.date_range = {'kind': 'dfareporting#dateRange',
                                'relativeDateRange': 'LAST_365_DAYS'}
             for field in fields:
@@ -392,6 +395,9 @@ class DcApi(object):
         # the last card would be downloaded again into this card's file.
         self.report_ids = []
         self.report_id_dict = {}
+        self.vendor_dict = {}
+        self.campaign_dict = {}
+        self.site_campaign_dict = {}
         self.parse_fields(sd, ed, fields)
         self.parse_campaign_filter()
         report_created = False
@@ -555,21 +561,24 @@ class DcApi(object):
         """
         Learns, from the delivery rows' placements, the vendor and campaign
         parts a reach row's invented Placement should carry, keyed by the
-        site and campaign the report names.
+        site and campaign the report names.  A site takes its first
+        placement's vendor.  A campaign, and a campaign's site, takes the
+        one its placements share and the card's label when they name more
+        than one, as its report counts people across all of them.
 
         :param tdf: The delivery rows, with their placements
         """
-        temp_col = 'PlacementPart'
-        cols = [('Site (CM360)', utl.placement_vendor_part, self.vendor_dict),
-                ('Campaign', utl.placement_campaign_part, self.campaign_dict)]
-        for col_name, place_idx, storage_dict in cols:
-            second_parts = tdf[utl.placement_col].str.split('_')
-            second_parts = second_parts.str[place_idx]
-            pair_df = tdf[[col_name]].copy()
-            pair_df[temp_col] = second_parts
-            unique_pairs = pair_df.drop_duplicates(subset=[col_name])
-            res = unique_pairs.set_index(col_name)[temp_col].to_dict()
-            storage_dict.update(res)
+        site = 'Site (CM360)'
+        parts = tdf[utl.placement_col].str.split('_')
+        campaigns = parts.str[utl.placement_campaign_part]
+        sites = tdf.drop_duplicates(subset=[site])
+        vendors = parts.loc[sites.index].str[utl.placement_vendor_part]
+        self.vendor_dict.update(zip(sites[site], vendors))
+        self.campaign_dict.update(utl.shared_values(
+            campaigns, tdf['Campaign'], self.reach_label).to_dict())
+        self.site_campaign_dict.update(utl.shared_values(
+            campaigns, [tdf['Campaign'], tdf[site]],
+            self.reach_label).to_dict())
 
     def add_placement_name(self, tdf):
         """
@@ -587,6 +596,10 @@ class DcApi(object):
         vendors = pd.Series('', index=tdf.index)
         if 'Site (CM360)' in tdf.columns:
             vendors = tdf['Site (CM360)'].map(self.vendor_dict)
+            pairs = pd.Series(list(zip(tdf['Campaign'], tdf['Site (CM360)'])),
+                              index=tdf.index, dtype=object)
+            by_site = pairs.map(self.site_campaign_dict)
+            campaigns = by_site.where(by_site.notna(), campaigns)
         tdf[place_col] = [utl.placement_name(vendor, campaign)
                           for vendor, campaign in zip(vendors, campaigns)]
         return tdf

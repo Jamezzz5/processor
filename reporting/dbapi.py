@@ -108,7 +108,6 @@ class DbApi(object):
         self.advertiser_id = None
         self.campaign_id = None
         self.campaign_ids = []
-        self.placement = utl.placement_spec('Creative', self.vendor_name)
         self.campaign_name_filter = []
         self.query_id = None
         self.report_id = None
@@ -195,9 +194,7 @@ class DbApi(object):
             groups = list(self.youtube_groups) + list(self.campaign_groups)
             metrics = list(self.youtube_metrics)
             self.query_type = 'YOUTUBE'
-        report_fields = [x for x in (fields or [])
-                         if x not in ('nan', self.no_reach_field)]
-        if report_fields:
+        if utl.report_fields(fields):
             metrics += list(self.view_metrics)
         self.default_groups = groups
         self.default_metrics = metrics
@@ -698,23 +695,19 @@ class DbApi(object):
 
     def suffix_reach(self, df, suffix, ed=None):
         """
-        Names a reach report's measures apart from any other level's,
+        Names a reach report's measures apart from any other level's and
         dates a whole range row to the end of the range so each run's
-        row replaces the last, and gives the rows the card's placement,
-        the campaign ids the report was narrowed to standing in while
-        the card's campaign is not known.
+        row replaces the last.
 
         :param df: One reach report's rows
         :param suffix: The report's column suffix
         :param ed: End of the range the reach covers, None for a daily
             report whose rows carry their day
-        :return: The rows renamed, dated and placed
+        :return: The rows renamed and dated
         """
         date = ed.strftime('%Y/%m/%d') if ed is not None else ''
-        df = utl.suffix_reach(df, list(self.reach_metrics.values()), suffix,
-                              self.date_col, date)
-        return utl.name_reach_rows(df, self.placement,
-                                   ','.join(self.campaign_ids))
+        return utl.suffix_reach(df, list(self.reach_metrics.values()), suffix,
+                                self.date_col, date)
 
     def get_test_report(self):
         """

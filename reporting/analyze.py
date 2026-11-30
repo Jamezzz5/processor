@@ -337,11 +337,14 @@ class Analyze(object):
 
     def generate_df_table(self, group, metrics, sort=None, data_filter=None,
                           df=pd.DataFrame(), sd_col='start_date',
-                          ed_col='end_date', min_max_dates=False):
+                          ed_col='end_date', min_max_dates=False,
+                          delivery_only=False):
         base_metrics = [x for x in metrics if x not in self.vc.metric_names]
         calc_metrics = [x for x in metrics if x not in base_metrics]
         if df.empty:
             df = self.df.copy()
+        if delivery_only:
+            df = df.loc[~utl.reach_only_rows(df)]
         if data_filter:
             filter_col = data_filter[0]
             filter_val = data_filter[1]
@@ -396,7 +399,8 @@ class Analyze(object):
             metrics += [value for values in kpis.values() for value in values]
             metrics = list(set(metrics))
         df = self.generate_df_table(group=group, metrics=metrics,
-                                    data_filter=data_filter)
+                                    data_filter=data_filter,
+                                    delivery_only=True)
         return df
 
     def generate_topline_metrics(self, data_filter=None, group=dctc.CAM):
@@ -741,7 +745,8 @@ class Analyze(object):
         if not metrics:
             logging.warning('Missing metric, could not determine flags.')
             return False
-        df = self.generate_df_table(group=[dctc.VEN, dctc.CAM], metrics=metrics)
+        df = self.generate_df_table(group=[dctc.VEN, dctc.CAM],
+                                    metrics=metrics, delivery_only=True)
         if df.empty:
             logging.warning('Dataframe empty, could not determine flags.')
             return False
@@ -1106,7 +1111,7 @@ class CheckAutoDictOrder(AnalyzeBase):
         dropping reach rows (a name column the ads fill left blank, or a
         name mostly blank parts) unless no other row is left."""
         cols = [str(x).removeprefix('::') for x in name_cols or []]
-        drop = pd.Series(False, index=tdf.index)
+        drop = utl.reach_report_rows(tdf)
         for col in [x for x in cols if x in tdf.columns]:
             blank = utl.blank_text(tdf[col])
             if not blank.all():
@@ -2211,7 +2216,8 @@ class CheckFlatSpends(AnalyzeBase):
         metrics = [cal.NCF, vmc.clicks]
         metrics = [metric for metric in metrics if metric in df.columns]
         df = self.aly.generate_df_table(pn_groups, metrics, sort=None,
-                                        data_filter=None, df=df)
+                                        data_filter=None, df=df,
+                                        delivery_only=True)
         df.reset_index(inplace=True)
         if dctc.BM in df.columns:
             df = df[(df[dctc.BM] == cal.BM_FLAT) |
@@ -3013,6 +3019,7 @@ class CheckPlacementsNotInMp(AnalyzeBase):
         """
         if df.empty or not set(self.cols).issubset(df.columns):
             return pd.DataFrame(columns=self.cols)
+        df = df.loc[~utl.reach_only_rows(df)]
         df = df.groupby(self.cols).size()
         df = df.reset_index().rename(columns={0: self.tmp_col})
         mp_placements = (
@@ -3163,6 +3170,7 @@ class CheckPlacementsNotInMp(AnalyzeBase):
             ignore_min = True
         match_df = self.translation_matches(
             df[dctc.PN], mp_names, data_source_name=vk, ignore_min=ignore_min)
+        match_df = self.pulled_names_only(match_df, data_source)
         if match_df.empty:
             return match_df
         msg = "Suggested matches for placements not in media plan:"
@@ -3189,6 +3197,31 @@ class CheckPlacementsNotInMp(AnalyzeBase):
             logging.warning(f'Suggested matches for {vk} were not saved; '
                             'the run keeps its current names.')
         return match_df
+
+    @staticmethod
+    def pulled_names_only(match_df, data_source):
+        """
+        The suggestions for names the source's placement column holds as
+        pulled and transformed.  A reach row is named after its card's
+        transforms, so a translation of a name it was given there never
+        meets it and would be written again on every run.
+
+        :param match_df: The suggested translations
+        :param data_source: The source they translate
+        :return: The suggestions a translation can apply
+        """
+        first_row = int(data_source.p.get(vmc.firstrow) or 0)
+        head = data_source.get_raw_df_before_transform(nrows=first_row + 2)
+        if (match_df.empty or head is None
+                or not utl.reach_report_cols(head)):
+            return match_df
+        raw = data_source.get_raw_df(name_reach=False)
+        column = data_source.p[vmc.placement]
+        if raw is None or column not in raw.columns:
+            return match_df
+        pulled = match_df[dctc.DICT_COL_VALUE].astype('U').isin(
+            raw[column].astype('U'))
+        return match_df[pulled].reset_index(drop=True)
 
     def fix_analysis(self, aly_dict, write=True):
         vks = aly_dict[vmc.vendorkey].unique()

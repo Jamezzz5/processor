@@ -110,8 +110,6 @@ class RedApi(object):
         self.username = None
         self.password = None
         self.campaign_filter = None
-        self.placement = utl.placement_spec(self.cols['ad'],
-                                            self.vendor_name)
         self.account = None
         self.config_list = None
         self.warn_config_list = None
@@ -283,10 +281,8 @@ class RedApi(object):
             sd = dt.datetime.today() - dt.timedelta(days=1)
         if ed is None or ed.date() == dt.datetime.today().date():
             ed = dt.datetime.today()
-        if fields:
-            for val in fields:
-                if str(val) != 'nan' and val != self.no_reach_field:
-                    self.account = val
+        for val in utl.report_fields(fields):
+            self.account = val
         return sd, ed
 
     def authorize_api(self, username, password, new_email):
@@ -1008,15 +1004,15 @@ class RedApi(object):
 
     def reach_to_df(self, response_list, report, ed):
         """
-        Names one reach report's objects, suffixes its measures, dates
-        its rows and gives them the card's placement: a whole range row
-        is dated to the end of the range, so each run's row replaces
-        the last, and a daily account row to its own day.
+        Names one reach report's objects, suffixes its measures and
+        dates its rows: a whole range row to the end of the range, so
+        each run's row replaces the last, and a daily account row to
+        its own day.
 
         :param response_list: The report's rows as dicts
         :param report: The reach_reports entry pulled
         :param ed: The end date the reach covers
-        :return: The rows named, renamed, dated and placed
+        :return: The rows named, renamed and dated
         """
         df = pd.DataFrame(response_list)
         if df.empty:
@@ -1024,11 +1020,8 @@ class RedApi(object):
         if report['id_col']:
             df = self.add_names_to_df(df, level_col=report['id_col'])
         date = '' if self.date_col in df.columns else ed.strftime('%Y-%m-%d')
-        df = utl.suffix_reach(df, self.reach_metrics, report['suffix'],
-                              self.date_col, date)
-        raw_cols = {v: k for k, v in self.cols.items()}
-        spec = utl.raw_placement_spec(self.placement, raw_cols)
-        return self.rename_columns(utl.name_reach_rows(df, spec))
+        return self.rename_columns(utl.suffix_reach(
+            df, self.reach_metrics, report['suffix'], self.date_col, date))
 
     def get_data(self, sd=None, ed=None, fields=None):
         """

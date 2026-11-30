@@ -62,7 +62,11 @@ na_values = ['', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN',
 sheet_name_splitter = ':::'
 tmp_file_suffix = 'TMP'
 no_reach_field = 'No Reach'
+reach_label_field = 'Reach Label'
+multi_campaign_label = 'Multi-campaign'
 platform_report_level = 'vendor'
+reach_levels = ('campaign', 'adset', 'adgroup', 'ad_group', 'insertion_order',
+                'line_item', platform_report_level)
 placement_col = 'Placement'
 placement_parts = 16
 placement_vendor_part = 1
@@ -712,7 +716,7 @@ def filter_df_on_col(df, col_name, col_val, exclude=False):
         logging.warning('Unable to filter df. Column "{}" '
                         'not in datasource.'.format(col_name))
         return df
-    df = df.dropna(subset=[col_name])
+    df = df.loc[df[col_name].notna() | reach_report_rows(df)]
     df = df.reset_index(drop=True)
     if exclude:
         df = df[~df[col_name].astype('U').str.contains(col_val)]
@@ -748,6 +752,96 @@ def pull_reach(fields):
     :return: False when the fields carry No Reach
     """
     return no_reach_field not in (fields or [])
+
+
+def reach_label(fields):
+    """
+    What a card's reach rows carry in place of a campaign when the
+    placements under them name more than one: the text after
+    'Reach Label::' in its api fields, Multi-campaign without one.
+
+    :param fields: The card's API_FIELDS values, None when it has none
+    :return: The label
+    """
+    prefix = '{}::'.format(reach_label_field)
+    for field in fields or []:
+        label = str(field)[len(prefix):].strip()
+        if str(field).startswith(prefix) and label:
+            return label
+    return multi_campaign_label
+
+
+def report_fields(fields):
+    """
+    A card's api fields less the ones that only steer its reach rows, for
+    an api that reads any other field as a setting of its report.
+
+    :param fields: The card's API_FIELDS values, None when it has none
+    :return: List of the fields a report reads
+    """
+    prefix = '{}::'.format(reach_label_field)
+    return [x for x in fields or []
+            if str(x) not in ('nan', no_reach_field)
+            and not str(x).startswith(prefix)]
+
+
+def reach_figures(df, reach_cols):
+    """
+    A df's reach columns as numbers, blank where a row has none.
+
+    :param df: Rows with or without the columns
+    :param reach_cols: The reach column names to read, None for none
+    :return: df of the columns the rows carry
+    """
+    present = [x for x in reach_cols or [] if x in df.columns]
+    return df[present].apply(pd.to_numeric, errors='coerce')
+
+
+def reach_report_cols(df):
+    """
+    The columns a reach report above the placement fills: those
+    reach_suffix names for a level.
+
+    :param df: Raw or processed rows
+    :return: List of the column names
+    """
+    suffixes = tuple(reach_suffix(x, daily=True) for x in reach_levels)
+    return [x for x in df.columns if str(x).endswith(suffixes)]
+
+
+def reach_report_rows(df, cols=None):
+    """
+    Which rows a reach report above the placement filled: those with a
+    figure above zero in one of its columns.  A zero is no figure, since
+    processing zero fills a mapped column on every row.
+
+    :param df: Raw or processed rows
+    :param cols: The columns to read, every reach_report_cols when None
+    :return: Boolean series, True for a report's row
+    """
+    cols = reach_report_cols(df) if cols is None else cols
+    return reach_figures(df, cols).gt(0).any(axis=1)
+
+
+reach_metric_cols = (vmc.reach, vmc.reach_c, vmc.reach_d, vmc.frequency,
+                     vmc.reach_p, vmc.frequency_p)
+
+
+def reach_only_rows(df):
+    """
+    Which processed rows carry a reach or frequency figure and no other
+    metric: a reach report's figure, which counts people and delivers
+    nothing, so no check of delivery, spend or placements reads it.
+
+    :param df: Processed rows
+    :return: Boolean series, True for a row of reach alone
+    """
+    alone = reach_figures(df, reach_metric_cols).gt(0).any(axis=1)
+    rows = alone.to_numpy()
+    other = [x for x in vmc.datafloatcol if x not in reach_metric_cols]
+    delivered = reach_figures(df.loc[rows], other).gt(0).any(axis=1)
+    alone.loc[rows] = ~delivered.to_numpy()
+    return alone
 
 
 def reach_suffix(level='', daily=False):
@@ -817,15 +911,13 @@ def placement_layout(order=None):
     :return: Tuple of the name's length, the vendor slot and the
         campaign slot, a slot None when the name has no room for it
     """
-    names = [str(x).split(':::')[0].strip() for x in (order or [])]
+    names = [str(x).split('::')[0].strip() for x in (order or [])]
     names = [x for x in names if x and x != 'nan']
-    length = len(names) or placement_parts
-    slots = []
-    for name, default in ((dctc.VEN, placement_vendor_part),
-                          (dctc.CAM, placement_campaign_part)):
-        slot = names.index(name) if name in names else default
-        slots.append(slot if slot < length else None)
-    return length, slots[0], slots[1]
+    if not names:
+        return placement_parts, placement_vendor_part, placement_campaign_part
+    slots = [names.index(x) if x in names else None
+             for x in (dctc.VEN, dctc.CAM)]
+    return len(names), slots[0], slots[1]
 
 
 def placement_name(vendor='', campaign='', layout=None):
@@ -870,7 +962,22 @@ def shifted_layout(layout, offset):
     return max(length - offset, 0), slots[0], slots[1]
 
 
-def placement_ahead(full_place_cols, column, auto_placement=dctc.FPN):
+def full_place_columns(full_place_cols):
+    """
+    The columns a card's full placement name joins, each with whether
+    the join strips its underscores.
+
+    :param full_place_cols: The card's Full Placement Name values, as a
+        list or still bar joined
+    :return: List of (column, strips) pairs in the full name's order
+    """
+    if isinstance(full_place_cols, str):
+        full_place_cols = full_place_cols.split('|')
+    return [(str(x)[2:], True) if str(x)[:2] == '::' else (str(x), False)
+            for x in full_place_cols or [] if str(x) != 'nan']
+
+
+def placement_sides(full_place_cols, column, auto_placement=dctc.FPN):
     """
     The columns a card's full placement name joins ahead of its placement
     column, each with whether the join strips its underscores.  The auto
@@ -885,18 +992,16 @@ def placement_ahead(full_place_cols, column, auto_placement=dctc.FPN):
     :return: Tuple of (column, strips) pairs in the full name's order
     """
     if str(auto_placement).strip() == dctc.PN:
-        return ()
-    if isinstance(full_place_cols, str):
-        full_place_cols = full_place_cols.split('|')
-    cols = [(str(x)[2:], True) if str(x)[:2] == '::' else (str(x), False)
-            for x in full_place_cols or []]
+        return (), ()
+    cols = full_place_columns(full_place_cols)
     names = [name for name, _ in cols]
     if column not in names:
-        return ()
-    return tuple(cols[:names.index(column)])
+        return (), ()
+    at = names.index(column)
+    return tuple(cols[:at]), tuple(cols[at + 1:])
 
 
-def raw_placement_spec(spec, raw_cols):
+def joined_name(df, columns):
     """
     A card's placement_spec in the raw keys an api's rows carry before it
     renames them: the placement column and every column ahead of it.
@@ -905,10 +1010,20 @@ def raw_placement_spec(spec, raw_cols):
     :param raw_cols: Dict of each reported column name to its raw key
     :return: The spec with its columns renamed
     """
-    ahead = tuple((raw_cols.get(name, name), strips)
-                  for name, strips in spec.get('ahead', ()))
-    return dict(spec, column=raw_cols.get(spec['column'], spec['column']),
-                ahead=ahead)
+    name = None
+    for idx, (column, strips) in enumerate(columns):
+        if column not in df.columns:
+            continue
+        values = df[column].astype('U').str.replace(
+            _WHITESPACE_RUN, ' ', regex=True).str.strip()
+        values = values.where(~blank_text(values), 'nan')
+        if strips:
+            values = values.str.replace('_', '', regex=False)
+        if name is None:
+            name = values if idx == 0 else '_' + values
+        else:
+            name = name + '_' + values
+    return name
 
 
 def parts_ahead(df, ahead):
@@ -923,14 +1038,26 @@ def parts_ahead(df, ahead):
     :param ahead: The columns ahead, from placement_ahead
     :return: Series of the part count per row
     """
-    parts = pd.Series(0, index=df.index)
-    for column, strips in ahead:
-        if strips or column not in df.columns:
-            parts += 1
-            continue
-        values = df[column].astype('U').where(~blank_text(df[column]), '')
-        parts += values.str.count('_') + 1
-    return parts
+    name = joined_name(df, ahead)
+    if name is None:
+        return pd.Series(1 if ahead else 0, index=df.index)
+    return name.str.count('_') + 1
+
+
+def named_ahead(df, ahead):
+    """
+    Which rows name every column ahead of a column, so their full
+    placement name runs unbroken up to it.
+
+    :param df: The card's rows
+    :param ahead: The (column, strips) pairs ahead of the column
+    :return: Boolean series, False for a row with a blank part ahead
+    """
+    named = pd.Series(not ahead or ahead[0][0] in df.columns, index=df.index)
+    for column, _ in ahead:
+        if column in df.columns:
+            named &= ~blank_text(df[column])
+    return named
 
 
 def blank_text(series):
@@ -955,7 +1082,41 @@ def first_mode(series):
     return modes.iloc[0] if len(modes) else ''
 
 
-def placement_spec(column, vendor, campaign='', order=None, ahead=()):
+def shared_values(values, by, differ=''):
+    """
+    The value the rows of each group share, blanks aside: differ for a
+    group whose rows name more than one and '' for one that names none.
+
+    :param values: The column to read, or a df of columns read apart
+    :param by: Each row's group, aligned with values
+    :param differ: What a group of differing rows takes
+    :return: The value per group, indexed by the group, a series for a
+        column and a df for a df
+    """
+    blank = values.apply(blank_text) if values.ndim > 1 else blank_text(values)
+    found = values.where(~blank).groupby(by)
+    return found.first().where(found.nunique() < 2, differ).fillna('')
+
+
+def row_key(df, columns):
+    """
+    One text key per row from the columns given, the same blank key for
+    every row when there are none, so rows group and look up alike by
+    any set of columns.
+
+    :param df: Rows whose columns are text
+    :param columns: The columns to key by, in order
+    :return: Series of the keys
+    """
+    key = pd.Series('', index=df.index)
+    for column in columns:
+        key = key + '\x1f' + df[column].str.strip()
+    return key
+
+
+def placement_spec(column, vendor, campaign='', order=None, ahead=(),
+                   after=(), label=multi_campaign_label, full=(),
+                   strips=False, known=None, platform=''):
     """
     How a card names a reach row's placement: the column it builds
     placements from, the vendor and campaign its placements carry, the
@@ -970,85 +1131,295 @@ def placement_spec(column, vendor, campaign='', order=None, ahead=()):
     :return: Dict of column, vendor, campaign, layout and ahead
     """
     return {'column': column, 'vendor': vendor, 'campaign': campaign,
-            'layout': placement_layout(order), 'ahead': tuple(ahead)}
+            'layout': placement_layout(order), 'ahead': tuple(ahead),
+            'after': tuple(after), 'label': label,
+            'full': tuple(full_place_columns(full)), 'strips': strips,
+            'known': known or {}, 'platform': platform}
 
 
-def name_reach_rows(df, spec, campaign=''):
+def known_parts(kids, cols, spec):
     """
-    Gives a reach report's rows the placement a card's dictionary reads
-    them by: the card's vendor and campaign in the slots its placements
-    keep them, in the column the card builds placements from, wherever
-    that column is blank.
+    A card's placements part by part as its dictionary splits their full
+    name, the vendor and campaign being the ones the dictionary maps a
+    placement to where it maps one: a dictionary mapped by hand knows a
+    name that does not follow the card's order.
 
-    :param df: One reach report's rows
+    :param kids: The card's delivery rows, as text
+    :param cols: The (column, strips) pairs the split name joins
     :param spec: The card's placement_spec
-    :param campaign: The campaign part when the card's is unknown
-    :return: The rows with the placement column filled where blank
+    :return: df of the parts by their place in the split name
     """
-    if df.empty:
+    length, vendor_slot, campaign_slot = spec['layout']
+    name = joined_name(kids, cols) if not kids.empty else None
+    if name is None:
+        return pd.DataFrame(index=kids.index, columns=range(length))
+    parts = name.str.split('_', expand=True).reindex(columns=range(length))
+    keys = joined_name(kids, spec['full'])
+    for slot, token in ((vendor_slot, 'vendor'),
+                        (campaign_slot, 'campaign')):
+        known = spec['known'].get(token)
+        if slot is None or not known or keys is None:
+            continue
+        mapped = keys.map(known)
+        parts[slot] = mapped.where(mapped.notna(), parts[slot])
+    return parts
+
+
+def reach_parts(df, spec, reach, account=None):
+    """
+    Each reach row's name part by part: what every placement under the
+    row keeps in that part of its full name (known_parts), blanks aside,
+    and '' where they differ.  A placement is under a row when it shares
+    every name the row carries, so an ad set's row reads its ads and a
+    campaign's every ad of the campaign.  An account's row, and a row
+    that names nothing, carries the vendor and campaign alone, the shape
+    the reporting reads a platform's own total by.  Where the placements
+    name more than one campaign the row takes the card's label.  A
+    vendor or campaign left blank, or a vendor they differ on, is the
+    card's dictionary's, else its placements', else for the vendor the
+    platform's name.
+
+    :param df: The card's rows, delivery and reach together
+    :param spec: The card's placement_spec
+    :param reach: Boolean series, True for a reach row
+    :param account: Boolean series, True for an account's reach row,
+        which may still name the account, as DV360's its advertiser
+    :return: df of the parts by their place in the full name, indexed
+        as the reach rows
+    """
+    length, vendor_slot, campaign_slot = spec['layout']
+    cols = (spec['ahead'] + ((spec['column'], spec['strips']),)
+            + spec['after'])
+    split = [name for name, _ in cols if name in df.columns]
+    names = ([name for name, _ in spec['full'] if name in df.columns]
+             or split)
+    rows = df.loc[reach, names].astype('U')
+    parts = pd.DataFrame('', index=rows.index, columns=range(length))
+    kids = df.loc[~reach, list(dict.fromkeys(names + split))]
+    kids = kids.drop_duplicates().astype('U')
+    kid_parts = known_parts(kids, cols, spec)
+    slots = [x for x in (vendor_slot, campaign_slot) if x is not None]
+    filled = ~rows.apply(blank_text)
+    patterns = filled.drop_duplicates().itertuples(index=False, name=None)
+    for flags in patterns if names and not kids.empty else ():
+        keys = [name for name, flag in zip(names, flags) if flag]
+        at = filled.index[(filled == list(flags)).all(axis=1)]
+        by = row_key(kids, keys)
+        shared = shared_values(kid_parts, by)
+        if campaign_slot is not None:
+            shared[campaign_slot] = shared_values(
+                kid_parts[campaign_slot], by, spec['label'])
+        if not keys:
+            shared = shared[slots].reindex(columns=shared.columns,
+                                           fill_value='')
+        found = shared.reindex(row_key(rows.loc[at], keys))
+        parts.loc[at] = found.fillna('').to_numpy()
+    if account is not None:
+        alone = account.reindex(parts.index, fill_value=False).astype(bool)
+        parts.loc[alone, [x for x in parts.columns if x not in slots]] = ''
+    for slot, own in ((vendor_slot, spec['vendor']),
+                      (campaign_slot, spec['campaign'])):
+        if slot is None:
+            continue
+        named = kid_parts[slot][~blank_text(kid_parts[slot])]
+        fallback = own or first_mode(named)
+        if slot == vendor_slot:
+            fallback = fallback or spec['platform']
+        parts[slot] = parts[slot].where(~blank_text(parts[slot]), fallback)
+    return parts
+
+
+def reach_name(parts, offset, lead, layout):
+    """
+    A reach row's name from its parts: those from offset on, as the
+    columns ahead hold the ones before.  Where every column ahead is the
+    row's own name (lead), the first part that is neither the vendor's
+    nor the campaign's stays blank, as placement_name leaves it: that
+    blank ends an object's own name, and the reporting reads tie its
+    delivery to it by the parts up to there.  An underscore inside a
+    part becomes a space, so the dictionary's split keeps every part in
+    place.
+
+    :param parts: The row's parts by place, from reach_parts
+    :param offset: How many parts the columns ahead of the name hold
+    :param lead: Whether the row names every column ahead
+    :param layout: The card's layout from placement_layout
+    :return: The underscore joined name
+    """
+    length, vendor_slot, campaign_slot = layout
+    named = [str(x).replace('_', ' ') for x in parts[offset:length]]
+    free = [x for x in range(offset, length)
+            if x not in (vendor_slot, campaign_slot)]
+    if lead and free:
+        named[free[0] - offset] = ''
+    return '_'.join(named)
+
+
+def name_reach_rows(df, spec):
+    """
+    Gives a card's reach rows the placement its dictionary reads them by:
+    in each part of the name, what the placements under the row share
+    (reach_parts, reach_name).  The name goes in the first column a row
+    leaves blank, from the one the card builds placements from on, so a
+    row that names an ad set there is finished in the next column.  A
+    column the full name strips of underscores is passed over, as the
+    join would run the name's parts together, and a row already named
+    there, by an import before rows were named here, keeps its name.
+
+    :param df: The card's rows, delivery and reach together
+    :param spec: The card's placement_spec, None to name no row
+    :return: The rows with their reach rows named
+    """
+    reach_cols = reach_report_cols(df) if spec else []
+    pending = reach_report_rows(df, reach_cols)
+    if not pending.any():
         return df
-    column = spec['column']
-    vendor, campaign = spec['vendor'], spec['campaign'] or campaign
-    offsets = parts_ahead(df, spec.get('ahead', ()))
-    names = offsets.map({
-        offset: placement_name(vendor, campaign,
-                               shifted_layout(spec['layout'], offset))
-        for offset in offsets.unique()}).astype(object)
-    if column in df.columns:
-        names = df[column].where(~blank_text(df[column]), names)
-    df[column] = names
+    df = df.reset_index(drop=True)
+    pending = pd.Series(pending.to_numpy(), index=df.index)
+    delivery = not pending.all()
+    account_cols = [x for x in reach_cols if str(x).endswith(
+        reach_suffix(platform_report_level, daily=True))]
+    parts = reach_parts(df, spec, pending,
+                        reach_report_rows(df, account_cols))
+    cols = (spec['ahead'] + ((spec['column'], spec['strips']),)
+            + spec['after'])
+    for idx in range(len(spec['ahead']), len(cols)):
+        column, strips = cols[idx]
+        # A column the delivery rows lack is out of their full name too,
+        # and making it would add a blank part to every one of them.
+        missing = column not in df.columns
+        if strips or (missing and (column != spec['column'] or delivery)):
+            continue
+        df[column] = df.get(column, pd.Series(index=df.index)).astype(object)
+        blank = blank_text(df.loc[pending, column])
+        rows = pending & blank.reindex(df.index, fill_value=False).astype(bool)
+        pending = pending & ~rows
+        at = rows.index[rows]
+        named = parts.loc[at].assign(
+            offset=parts_ahead(df.loc[at], cols[:idx]),
+            lead=named_ahead(df.loc[at], cols[:idx]))
+        last = idx == len(cols) - 1
+        for key, labels in named.groupby(list(named.columns)).groups.items():
+            name = reach_name(key[:-2], key[-2], key[-1], spec['layout'])
+            if key[-1] and last and not name.split('_')[-1]:
+                # The export glues an upload id onto the last part, so a
+                # blank there would no longer end the object's own name.
+                name += '_'
+            if name.strip('_') or key[-1]:
+                df.loc[labels, column] = name
     return df
 
 
-def card_placement_tokens(dict_file):
+def read_card_dictionary(dict_file):
     """
-    The vendor and campaign a card's existing placements map to: the
-    values its dictionary carries most often, which a constant dictionary
-    writes into it as well.  The file is read as it is and never created,
-    so a card with no dictionary yet learns nothing.
+    A card's dictionary as it is, read and never created, so a card with
+    no dictionary yet has none.
 
     :param dict_file: The card's FILENAME_DICTIONARY value
-    :return: Tuple of the vendor and campaign, '' where none is known
+    :return: df of the dictionary, None when there is none
     """
     name = str(dict_file or '').strip()
-    tokens = {dctc.VEN: '', dctc.CAM: ''}
     if not name or name == 'nan' or not os.path.isfile(
             os.path.join(dict_path, name)):
-        return tokens[dctc.VEN], tokens[dctc.CAM]
+        return None
     df = import_read_csv(name, dict_path)
-    if not isinstance(df, pd.DataFrame):
-        return tokens[dctc.VEN], tokens[dctc.CAM]
+    return df if isinstance(df, pd.DataFrame) else None
+
+
+def dictionary_parts(df):
+    """
+    The vendor and the campaign a card's dictionary maps each full
+    placement name to, blanks left out.
+
+    :param df: The card's dictionary, None for none
+    :return: Dict of 'vendor' and 'campaign', each a dict by full name
+    """
+    known = {}
+    if df is None or dctc.FPN not in df.columns:
+        return known
+    keys = df[dctc.FPN].astype('U')
+    for token, col in (('vendor', dctc.VEN), ('campaign', dctc.CAM)):
+        if col not in df.columns:
+            continue
+        values = df[col].astype('U').str.strip()
+        mapped = ~blank_text(values)
+        known[token] = dict(zip(keys[mapped], values[mapped]))
+    return known
+
+
+def dictionary_tokens(df):
+    """
+    The vendor and campaign a card's dictionary carries most often, which
+    a constant dictionary writes into it as well.
+
+    :param df: The card's dictionary, None for none
+    :return: Tuple of the vendor and campaign, '' where none is known
+    """
+    tokens = {dctc.VEN: '', dctc.CAM: ''}
     for col in tokens:
-        if col in df.columns:
+        if df is not None and col in df.columns:
             values = df[col].astype('U').str.strip()
             tokens[col] = first_mode(values[~blank_text(values)])
     return tokens[dctc.VEN], tokens[dctc.CAM]
 
 
-def set_card_placement(api, params):
+def card_placement_tokens(dict_file):
     """
-    Tells a reach-capable api how the card it is about to pull names its
-    placements, from the card's vendor matrix row and dictionary: the
-    column, the slots its auto dictionary order keeps the vendor and
-    campaign in, the columns its full placement name joins ahead of that
-    column, and the vendor and campaign its placements map to.  An api
-    without reach rows has no placement and is left alone; a card that
-    says nothing on a part leaves the api's own default for it.
+    The vendor and campaign a card's existing placements map to: the
+    values its dictionary carries most often.  The file is read as it is
+    and never created, so a card with no dictionary yet learns nothing.
 
-    :param api: The api object about to pull the card
-    :param params: The card's vendor matrix row from vendor_set
+    :param dict_file: The card's FILENAME_DICTIONARY value
+    :return: Tuple of the vendor and campaign, '' where none is known
     """
-    if not hasattr(api, 'placement'):
-        return
-    spec = api.placement
+    return dictionary_tokens(read_card_dictionary(dict_file))
+
+
+def platform_name(key):
+    """
+    The partner name an API card's platform goes by, as the plan's
+    partner translation lists it first.
+
+    :param key: The card's vendor key
+    :return: The name, '' for a card that is not an API's
+    """
+    parts = str(key or '').split('_')
+    api = parts[1] if parts[0] == 'API' and len(parts) > 1 else ''
+    return (vmc.api_partner_name_translation.get(api) or [''])[0]
+
+
+def card_placement(params, key=''):
+    """
+    How a card names its reach rows, from its vendor matrix row and
+    dictionary: the column, the slots its auto dictionary order keeps
+    the vendor and campaign in, the columns its full placement name
+    joins around that column, the vendor and campaign its placements
+    map to and the label in its api fields.
+
+    :param params: The card's vendor matrix row from vendor_set
+    :param key: The card's vendor key
+    :return: The card's placement_spec, None for a card whose reach rows
+        are not named here: CM360's, which its api names in the shape
+        the reporting reads its totals by, and one whose dictionary
+        splits a full name its placement column is not part of
+    """
     column = str(params.get(vmc.placement, '') or '').strip()
-    column = column if column and column != 'nan' else spec['column']
-    vendor, campaign = card_placement_tokens(params.get(vmc.filenamedict))
-    api.placement = placement_spec(
-        column, vendor or spec['vendor'], campaign or spec['campaign'],
-        params.get(vmc.autodicord), placement_ahead(
-            params.get(vmc.fullplacename), column,
-            params.get(vmc.autodicplace, dctc.FPN)))
+    full = params.get(vmc.fullplacename)
+    auto = params.get(vmc.autodicplace, dctc.FPN)
+    pairs = dict(full_place_columns(full))
+    by_placement = str(auto).strip() == dctc.PN
+    cm360 = get_api_type(key) == vmc.api_dc_key.lower()
+    if (not column or column == 'nan' or cm360
+            or not (by_placement or column in pairs)):
+        return None
+    dictionary = read_card_dictionary(params.get(vmc.filenamedict))
+    vendor, campaign = dictionary_tokens(dictionary)
+    ahead, after = placement_sides(full, column, auto)
+    return placement_spec(
+        column, vendor, campaign, params.get(vmc.autodicord), ahead, after,
+        reach_label(params.get(vmc.apifields)), full,
+        not by_placement and pairs.get(column, False),
+        dictionary_parts(dictionary), platform_name(key))
 
 
 def reach_range_fits(sd, ed, max_days, platform):

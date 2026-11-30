@@ -41,6 +41,7 @@ class VendorMatrix(object):
         self.process_omit_list = None
         self.tdf = None
         self.df = None
+        self.reach_rows = []
         self.unreadable = False
         self.vm_parse()
         self.vm_import_keys()
@@ -260,11 +261,29 @@ class VendorMatrix(object):
         logging.info('Initializing {}'.format(vk))
         if vk == plan_key:
             self.tdf = import_plan_data(vk, self.df, self.plan_omit_list,
+                                        self.loop_reach_rows(),
                                         **self.ven_param)
         else:
             ds = DataSource(vk, self.vm_rules_dict, **self.ven_param)
             self.tdf = ds.import_data()
+            self.reach_rows.append(ds.reach_rows.to_numpy(dtype=bool))
         return self.tdf
+
+    def loop_reach_rows(self):
+        """
+        Which rows of the loop's data a reach report filled, as each
+        card's source marked them on its way in.
+
+        :returns: boolean series over the loop's data, None when the
+            cards read do not line up with it row for row
+        """
+        rows = np.concatenate(self.reach_rows or [np.array([], dtype=bool)])
+        if self.df is None or len(rows) != len(self.df):
+            if rows.any():
+                logging.warning('Reach rows could not be lined up with the '
+                                'data, so the plan check reads them too.')
+            return None
+        return pd.Series(rows, index=self.df.index)
 
     def set_full_filename(self):
         for col in [vmc.filename, vmc.filename_true]:
@@ -293,6 +312,7 @@ class VendorMatrix(object):
                 'against.  Restore the row and run again.'.format(
                     csv_full_file, plan_key))
         self.df = pd.DataFrame(columns=[vmc.date, dctc.FPN, dctc.PN, dctc.BM])
+        self.reach_rows = []
         self.sort_vendor_list()
         for vk in self.vl:
             self.tdf = self.vendor_get(vk)
@@ -1031,6 +1051,7 @@ class DataSource(object):
         self.ic_params = None
         self.p = self.params
         self.df = pd.DataFrame()
+        self.reach_rows = pd.Series(dtype=bool)
         for k in ven_param:
             setattr(self, k, ven_param[k])
 
@@ -1065,7 +1086,16 @@ class DataSource(object):
         df = utl.first_last_adj(df, self.p[vmc.firstrow], self.p[vmc.lastrow])
         return df
 
-    def get_raw_df(self, nrows=None):
+    def get_raw_df(self, nrows=None, name_reach=True):
+        """
+        The card's raw rows after its transforms, with their full
+        placement name.
+
+        :param nrows: How many rows to read, None for all
+        :param name_reach: Whether to name the reach rows, as the card
+            is processed, or leave them as pulled
+        :returns: df of the rows
+        """
         df = self.get_raw_df_before_transform(nrows=nrows)
         if df is None or df.empty:
             return df
@@ -1073,6 +1103,9 @@ class DataSource(object):
             if 'StringReplaceAll' in str(self.p[vmc.transform]) else []
         df = df_transform(df, self.p[vmc.transform], [], delim_cols,
                           vendor_key=self.key)
+        if name_reach and utl.reach_report_cols(df):
+            df = utl.name_reach_rows(
+                df, utl.card_placement(self.p, self.key))
         df = full_placement_creation(df, self.key, dctc.FPN,
                                      self.p[vmc.fullplacename])
         return df
@@ -1141,12 +1174,39 @@ class DataSource(object):
         df = utl.date_removal(df, vmc.date, self.p[vmc.startdate],
                               self.p[vmc.enddate])
         df = ad_cost_calculation(df)
+        self.reach_rows = utl.reach_report_rows(df)
         df = utl.col_removal(df, self.key, self.p[vmc.dropcol])
         df = utl.apply_rules(df, self.vm_rules, utl.POST, **self.p)
         return df
 
+    def drop_unused_reach(self, df):
+        """
+        Drops the rows of a reach report the card makes nothing of:
+        those with no figure above zero in a column it maps to a metric
+        or keeps past its dropped columns.  Such a row would process to
+        a row of zeros that only the checks on delivery would read.  A
+        row with delivery is never a report's, whatever its reach
+        columns hold, as a transform may fill them with zeros.
+
+        :param df: the raw df
+        :returns: the df without those rows
+        """
+        cols = utl.reach_report_cols(df)
+        if not cols:
+            return df
+        mapped = [x for col in vmc.datafloatcol for x in self.p.get(col, [])]
+        kept = utl.col_removal(df.iloc[:0], self.key,
+                               self.p.get(vmc.dropcol, []), warn=False)
+        used = [x for x in cols if x in mapped or x in kept.columns]
+        delivered = utl.reach_figures(
+            df, [x for x in mapped if x not in cols]).gt(0).any(axis=1)
+        reach = utl.reach_figures(df, cols).notna().any(axis=1) & ~delivered
+        return df.loc[~reach | utl.reach_report_rows(df, used)]
+
     def import_data(self):
         self.df = self.get_raw_df()
+        if self.df is not None and not self.df.empty:
+            self.df = self.drop_unused_reach(self.df)
         if self.df is None or self.df.empty:
             return self.df
         self.df = self.get_and_merge_dictionary(self.df)
@@ -1192,18 +1252,25 @@ class DataSource(object):
         return list(set(delim_cols))
 
 
-def import_plan_data(key, df, plan_omit_list, **kwargs):
+def import_plan_data(key, df, plan_omit_list, reach_rows=None, **kwargs):
     """
-    Imports and cleans plan data
+    Imports and cleans plan data.  A reach report's rows carry no spend
+    to plan against and are often named above any one campaign, so they
+    are left out of the check for planned spend that is missing.
+
     :param key: vendor key
     :param df: data frame with plan net data
     :param plan_omit_list: list with values to omit
+    :param reach_rows: boolean series over df, True for a reach report's
+        row, None to check every row
     :param kwargs: dictionary with keyword arguments
     """
     if df is None or df.empty:
         df = pd.DataFrame(columns=kwargs[vmc.fullplacename] + [vmc.vendorkey])
     start_date = set_start_date(df)
     df = df.loc[~df[vmc.vendorkey].isin(plan_omit_list)]
+    if reach_rows is not None:
+        df = df.loc[~reach_rows.reindex(df.index, fill_value=False)]
     plan_cols = [x for x in kwargs[vmc.fullplacename] if x in df.columns]
     missing_cols = [x for x in kwargs[vmc.fullplacename]
                     if x not in df.columns]
@@ -1407,8 +1474,10 @@ def df_single_transform(df, transform, delim_cols=None, vendor_key=None):
                         'not in datasource.'.format(transform_type, cols[0],
                                                     cols[1]))
             return df
-        df[cols[0]] = (df[cols[0]].astype(str) + '_'
-                       + df[cols[1]].astype(str))
+        joined = df[cols[0]].astype(str) + '_' + df[cols[1]].astype(str)
+        unnamed = (df[cols[0]].isna() & df[cols[1]].isna()
+                   & utl.reach_report_rows(df))
+        df[cols[0]] = joined.where(~unnamed)
         df.drop(cols[1], axis=1, inplace=True)
     elif transform_type == vmc.transform_raw_translate:
         tc = dct.DictTranslationConfig()
