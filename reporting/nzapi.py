@@ -146,9 +146,11 @@ class NzApi(object):
     @staticmethod
     def raw_request(method, url, params=None, body=None, header=None):
         if method == 'post':
-            response = requests.post(url, json=body, headers=header)
+            response = requests.post(url, json=body, headers=header,
+                                     timeout=utl.REQUEST_TIMEOUT)
         elif method == 'get':
-            response = requests.get(url, params=params, headers=header)
+            response = requests.get(url, params=params, headers=header,
+                                    timeout=utl.REQUEST_TIMEOUT)
         else:
             response = None
         time.sleep(1)

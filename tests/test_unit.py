@@ -25,6 +25,7 @@ import urllib3.exceptions as url_ex
 from PIL import Image, ImageDraw
 import selenium.common.exceptions as ex
 from selenium.webdriver.common.by import By
+from selenium.webdriver.remote.client_config import ClientConfig
 from selenium.webdriver.remote.command import Command
 from selenium.webdriver.remote.remote_connection import RemoteConnection
 from processor.main import main
@@ -735,6 +736,41 @@ class _FakeS3(object):
 
 
 class TestUtils:
+    def test_utc_now_is_naive_utc(self):
+        now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+        assert abs(utl.utc_now() - now) < dt.timedelta(seconds=5)
+
+    @pytest.mark.filterwarnings('error::FutureWarning')
+    @pytest.mark.parametrize('helper, values, args, want', [
+        (utl.fill_na, [1, None], (0,), [1, 0]),
+        (utl.fill_forward, [1.5, None], (), [1.5, 1.5]),
+        (utl.replace_listed, ['nan', 2], (['nan'], 0), [0, 2])])
+    def test_fills_keep_pandas_2_dtypes(self, helper, values, args, want):
+        """An object column that fills to all numbers comes back
+        numeric, as pandas 2 left it, with no deprecation warning."""
+        filled = helper(pd.Series(values, dtype=object), *args)
+        assert filled.tolist() == want
+        assert filled.dtype == np.array(want).dtype
+
+    @pytest.mark.filterwarnings('error::FutureWarning')
+    def test_concat_rows_keeps_pandas_2_dtypes(self):
+        """An all-NA frame does not decide a column's dtype."""
+        blank = pd.DataFrame({'day': [np.nan], 'n': [1]})
+        dated = pd.DataFrame({'day': pd.to_datetime(['2026-01-02'])})
+        rows = utl.concat_rows([blank, dated], join='inner')
+        assert rows.columns.tolist() == ['day']
+        assert rows['day'].dtype == 'datetime64[ns]'
+
+    @pytest.mark.filterwarnings('error::FutureWarning')
+    def test_set_cell_widens_only_for_a_non_number(self):
+        df = pd.DataFrame({'a': [1.0, 2.0]})
+        for value in (3, np.nan, None, pd.NA):
+            utl.set_cell(df, 1, 'a', value)
+            assert df['a'].dtype == np.float64, value
+        utl.set_cell(df, 0, 'a', 'Q3')
+        assert df['a'].dtype == object
+        assert df['a'].tolist()[0] == 'Q3'
+
     def test_dir_check(self):
         directory_name = 'test'
         utl.dir_check(directory_name)
@@ -1221,33 +1257,29 @@ class TestUtils:
         sw.quit()
 
     def test_command_timeout(self):
-        """Driver commands must be capped on the client side.
-
-        Selenium builds its connection pool with no timeout, so a
-        driver that stops answering blocks the caller forever instead
-        of raising. The pool is built when the driver is constructed,
-        so the cap only takes if it is set before that. A command that
-        times out is not re-sent.
+        """Driver commands are capped on the client side, below
+        ``wd.Chrome``'s own 120 seconds, and a timed-out one is not re-sent.
         """
         sw = utl.SeleniumWrapper()
-        pool_kw = sw.browser.command_executor._conn.connection_pool_kw
+        executor = sw.browser.command_executor
+        pool_kw = executor._conn.connection_pool_kw
         try:
-            assert pool_kw['timeout'] == sw.command_timeout
+            assert executor.client_config.timeout == sw.command_timeout
             assert pool_kw['retries'] is sw.command_retries
         finally:
             sw.quit()
 
-    def test_a_timed_out_command_is_sent_once(self, monkeypatch):
+    def test_a_timed_out_command_is_sent_once(self):
         """A driver that stops answering costs one command timeout per
         command, never four.
 
         urllib3 re-sends a GET or DELETE after a read timeout, so a hung
         driver held ``quit`` for four timeouts.
         """
-        monkeypatch.setattr(RemoteConnection, '_timeout', 0.2)
         with _SilentDriver() as driver:
-            executor = RemoteConnection(driver.url, keep_alive=True,
-                                        ignore_proxy=True)
+            executor = RemoteConnection(
+                ignore_proxy=True, client_config=ClientConfig(
+                    driver.url, keep_alive=True, timeout=0.2))
             _bare_wrapper().send_commands_once(
                 types.SimpleNamespace(command_executor=executor))
             with pytest.raises(url_ex.ReadTimeoutError):
@@ -1300,8 +1332,9 @@ class TestUtils:
             time.sleep(0.5)
             assert other.poll() is None
         finally:
-            child.kill()
-            other.kill()
+            for process in (child, other):
+                process.kill()
+                process.wait(timeout=10)
         assert not profile.exists() and sw.browser_profile == ''
         assert sw.reap_browser() == 0
 
@@ -2410,7 +2443,8 @@ class TestUtils:
         chrome = Mock(return_value=types.SimpleNamespace(
             window_handles=['w0'], close=Mock(), quit=Mock(),
             capabilities={}, command_executor=RemoteConnection(
-                'http://127.0.0.1:9', keep_alive=True, ignore_proxy=True)))
+                ignore_proxy=True, client_config=ClientConfig(
+                    'http://127.0.0.1:9', keep_alive=True))))
         monkeypatch.setattr(utl.VirtualDisplay, 'available',
                             Mock(return_value=True))
         monkeypatch.setattr(utl.VirtualDisplay, 'start',
@@ -2428,6 +2462,25 @@ class TestUtils:
         assert os.environ.get('DISPLAY') == before
         sw.quit()
         assert stops.call_count == 1 and sw.display is None
+
+    def test_selenium_manager_sends_no_usage_stats(self, monkeypatch):
+        """The wrapper turns Selenium Manager's usage stats off, and
+        leaves an explicit setting alone."""
+        chrome = Mock(return_value=types.SimpleNamespace(
+            window_handles=['w0'], close=Mock(), quit=Mock(),
+            capabilities={}, command_executor=RemoteConnection(
+                ignore_proxy=True, client_config=ClientConfig(
+                    'http://127.0.0.1:9', keep_alive=True))))
+        monkeypatch.setattr(utl.wd, 'Chrome', chrome)
+        monkeypatch.setattr(utl.SeleniumWrapper, 'configure_browser',
+                            Mock())
+        monkeypatch.setenv('SE_AVOID_STATS', '')
+        monkeypatch.delenv('SE_AVOID_STATS')
+        utl.SeleniumWrapper().quit()
+        assert os.environ['SE_AVOID_STATS'] == 'true'
+        monkeypatch.setenv('SE_AVOID_STATS', 'false')
+        utl.SeleniumWrapper().quit()
+        assert os.environ['SE_AVOID_STATS'] == 'false'
 
     def test_chrome_service_waits_on_the_driver_not_its_port(
             self, monkeypatch):
@@ -3679,10 +3732,13 @@ class TestAccountListing:
         rows = [{'id': 't2_other', 'name': 'other',
                  'time_zone_id': 'America/New_York'},
                 {'id': 't2_a', 'name': 'liquid', 'time_zone_id': 'UTC'}]
-        monkeypatch.setattr(redapi.requests, 'get',
-                            lambda url, headers=None: self.response(
-                                {'data': rows}))
+        timeouts = []
+        monkeypatch.setattr(
+            redapi.requests, 'get',
+            lambda url, headers=None, timeout=None: (
+                timeouts.append(timeout) or self.response({'data': rows})))
         assert api.request_ad_accounts('b1') == rows
+        assert timeouts == [redapi.utl.REQUEST_TIMEOUT]
         assert api.get_ad_accounts_by_business(['b1']) == 't2_a'
         assert api.time_zone_id == 'UTC'
         api.username = 'T2_A'
@@ -4860,12 +4916,11 @@ class TestAnalyze:
         assert rdf[0][place_analyze.suggested_col] == other_col
         raw_file_name = 'rawfile_test.csv'
         if not os.path.exists(raw_file_name):
-            return True
+            return
         df = pd.read_csv(raw_file_name)
         rdf = place_analyze.find_placement_col_in_df(
             df, result_df=[])
         assert rdf
-        return True
 
     @staticmethod
     def get_output_as_df(with_plan=False, new_place=''):

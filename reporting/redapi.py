@@ -14,6 +14,7 @@ import selenium.common.exceptions
 import reporting.utils as utl
 import selenium.common.exceptions as ex
 import reporting.vmcolumns as vmc
+from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 
 
@@ -310,7 +311,7 @@ class RedApi(object):
                 for xpath in xpaths:
                     self.sw.click_on_xpath(xpath)
                 email_xpath = """//*[@id="react-select-9-input"]"""
-                elem = self.browser.find_element_by_xpath(email_xpath)
+                elem = self.browser.find_element(By.XPATH, email_xpath)
                 elem.send_keys(new_email)
                 next_xpath = ('/html/body/div[5]/div/div/div/div/'
                               'span[2]/button[2]/div')
@@ -359,13 +360,13 @@ class RedApi(object):
                     self.browser.switch_to.window(
                         self.browser.window_handles[-1])
         try:
-            self.sw.browser.switch_to_alert().accept()
+            self.sw.browser.switch_to.alert.accept()
         except selenium.common.exceptions.NoAlertPresentException as e:
             logging.info('No alert: {}'.format(e))
         user_pass = [(self.username, '//*[@id="login-username"]'),
                      (self.password, '//*[@id="login-password"]')]
         for item in user_pass:
-            elem = self.browser.find_element_by_xpath(item[1])
+            elem = self.browser.find_element(By.XPATH, item[1])
             elem.send_keys(item[0])
             self.sw.random_delay(0.3, 1)
             if item[0] == self.password:
@@ -388,7 +389,7 @@ class RedApi(object):
             return False
         error_xpath = '/html/body/div/div/div[2]/div/form/fieldset[2]/div'
         try:
-            self.browser.find_element_by_xpath(error_xpath)
+            self.browser.find_element(By.XPATH, error_xpath)
             logging.warning('Incorrect password, returning empty df.')
             return False
         except:
@@ -419,7 +420,7 @@ class RedApi(object):
 
     def get_cal_month(self, lr=1):
         cal_class = 'DayPicker-Caption'
-        month = self.browser.find_elements_by_class_name(cal_class)
+        month = self.browser.find_elements(By.CLASS_NAME, cal_class)
         month = month[lr - 1].text
         month = dt.datetime.strptime(month, '%B %Y')
         if lr == 2:
@@ -436,7 +437,8 @@ class RedApi(object):
         return comp
 
     def change_month(self, date, lr, month):
-        cal_el = self.browser.find_elements_by_class_name("DayPicker-NavButton")
+        cal_el = self.browser.find_elements(
+            By.CLASS_NAME, "DayPicker-NavButton")
         cal_el = cal_el[lr - 1]
         month_diff = abs((((month.year - date.year) * 12) +
                           month.month - date.month))
@@ -475,8 +477,8 @@ class RedApi(object):
         self.open_calendar(base_xpath)
         self.set_date(sd)
         self.set_date(ed)
-        elem = self.browser.find_elements_by_xpath(
-            "//*[contains(text(), 'Update')]")
+        elem = self.browser.find_elements(
+            By.XPATH, "//*[contains(text(), 'Update')]")
         if len(elem) > 1:
             elem = elem[1]
         else:
@@ -490,7 +492,7 @@ class RedApi(object):
 
     def click_grouped_metrics(self):
         xpath = '//span[contains(normalize-space(), "All metrics")]'
-        elems = self.sw.browser.find_elements_by_xpath(xpath)
+        elems = self.sw.browser.find_elements(By.XPATH, xpath)
         for elem in elems[1:]:
             elem.click()
 
@@ -521,7 +523,7 @@ class RedApi(object):
     def get_base_xpath(self):
         base_app_xpath = '//*[@id="app"]/div/div[1]/div[2]/div'
         try:
-            self.browser.find_element_by_xpath(base_app_xpath)
+            self.browser.find_element(By.XPATH, base_app_xpath)
         except ex.NoSuchElementException:
             base_app_xpath = base_app_xpath[:-3]
         base_app_xpath += '/'
@@ -537,7 +539,7 @@ class RedApi(object):
 
     def change_account(self):
         drop_class = 'automation-account-name'
-        elem = self.browser.find_elements_by_class_name(drop_class)
+        elem = self.browser.find_elements(By.CLASS_NAME, drop_class)
         elem[0].click()
         account_xpath = '//a[text()="{}"]'.format(self.account)
         self.sw.click_on_xpath(account_xpath)
@@ -576,7 +578,8 @@ class RedApi(object):
             'refresh_token': self.refresh_token
         }
         auth = HTTPBasicAuth(self.client_id, self.client_secret)
-        r = requests.post(url, headers=headers, data=data, auth=auth)
+        r = requests.post(url, headers=headers, data=data, auth=auth,
+                          timeout=utl.REQUEST_TIMEOUT)
         self.access_token = r.json()['access_token']
         self.headers = {'Accept': 'application/json',
                         'Authorization': 'Bearer {}'.format(self.access_token)}
@@ -682,7 +685,8 @@ class RedApi(object):
         url = self.business_url
         errors = 0
         for x in range(100):
-            r = requests.get(url, headers=self.headers)
+            r = requests.get(url, headers=self.headers,
+                             timeout=utl.REQUEST_TIMEOUT)
             if r.status_code == 200:
                 if 'data' in r.json():
                     new_business_ids = [x['id'] for x in r.json()['data']]
@@ -710,7 +714,8 @@ class RedApi(object):
         url = '{}businesses/{}/ad_accounts'.format(
             self.base_api_url, business_id)
         for x in range(20):
-            r = requests.get(url, headers=self.headers)
+            r = requests.get(url, headers=self.headers,
+                             timeout=utl.REQUEST_TIMEOUT)
             try:
                 resp = r.json()
             except json.decoder.JSONDecodeError as e:
@@ -824,7 +829,7 @@ class RedApi(object):
                 account_id, sd, ed, self.time_zone_id, attempt + 1)
             logging.info(msg)
             r = requests.post(next_url, headers=self.headers, json=body,
-                              params=params)
+                              params=params, timeout=utl.REQUEST_TIMEOUT)
             try:
                 response = r.json()
             except requests.exceptions.JSONDecodeError as e:
@@ -864,7 +869,8 @@ class RedApi(object):
             name = ''
             ad_data = {}
             for x in range(20):
-                r = requests.get(url, headers=self.headers)
+                r = requests.get(url, headers=self.headers,
+                                 timeout=utl.REQUEST_TIMEOUT)
                 try:
                     resp_json = r.json()
                 except json.decoder.JSONDecodeError as e:

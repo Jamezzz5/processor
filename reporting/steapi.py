@@ -97,9 +97,11 @@ class SteApi(object):
                     header=None):
         try:
             if method == 'POST':
-                r = requests.post(url, json=body, headers=header)
+                r = requests.post(url, json=body, headers=header,
+                                  timeout=utl.REQUEST_TIMEOUT)
             else:
-                r = requests.get(url, params=params, headers=header)
+                r = requests.get(url, params=params, headers=header,
+                                 timeout=utl.REQUEST_TIMEOUT)
         except requests.urllib3.exceptions.ProtocolError as e:
             logging.warning('ProtocolError - retrying: {}'.format(e))
             time.sleep(60)

@@ -801,7 +801,7 @@ class AmzApi(object):
         :param report_format: format reported by v1, e.g. CSV
         :returns: dataframe
         """
-        r = requests.get(url)
+        r = requests.get(url, timeout=utl.REQUEST_TIMEOUT)
         content = r.content
         if content[:2] == b'\x1f\x8b':
             content = gzip.decompress(content)
@@ -1252,7 +1252,7 @@ class AmzApi(object):
                               json_response_key='url', sleep_time=5)
         if 'url' in r.json():
             report_url = r.json()['url']
-            r = requests.get(report_url)
+            r = requests.get(report_url, timeout=utl.REQUEST_TIMEOUT)
             df = pd.read_json(io.BytesIO(r.content), compression='gzip')
             cols = ['campaignId', 'name']
             if entity == 'adGroups':
@@ -1364,7 +1364,7 @@ class AmzApi(object):
         timestamp = dt.datetime.strptime(timestamp, '%Y-%m-%dT%H:%M:%SZ')
         if not timestamp:
             return True
-        age = dt.datetime.utcnow() - timestamp
+        age = utl.utc_now() - timestamp
         return age.total_seconds() > hours * 3600
 
     def purge_expired_cache(self, hours=24, fresh_pull=False):
@@ -1422,7 +1422,7 @@ class AmzApi(object):
         url = f'https://www.amazon.com/gp/product/{asin}'
         product_name = ''
         try:
-            r = requests.get(url)
+            r = requests.get(url, timeout=utl.REQUEST_TIMEOUT)
             if r.status_code != 200:
                 return None
             html_text = r.text
@@ -1504,7 +1504,7 @@ class AmzApi(object):
             if 'status' in r.json():
                 if r.json()['status'] == complete_status:
                     report_url = r.json()[url_key]
-                    r = requests.get(report_url)
+                    r = requests.get(report_url, timeout=utl.REQUEST_TIMEOUT)
                     if self.amazon_dsp and not self.product_report:
                         df = pd.DataFrame(r.json())
                     else:
@@ -1680,7 +1680,7 @@ class AmzApi(object):
             request_method = self.client.post
         else:
             request_method = self.client.get
-        self.r = request_method(url, **kwargs)
+        self.r = request_method(url, timeout=utl.REQUEST_TIMEOUT, **kwargs)
         return self.r
 
     def request_error(self):
@@ -1801,7 +1801,8 @@ class AmzApi(object):
             "Content-Type": "application/json"
         }
         url = f"{self.base_url}/amc/instances"
-        r = requests.get(url, headers=self.headers)
+        r = requests.get(url, headers=self.headers,
+                         timeout=utl.REQUEST_TIMEOUT)
         data = r.json()
         instance_id = data['instances'][0]['instanceId']
         return instance_id
@@ -1843,7 +1844,8 @@ class AmzApi(object):
                 ]
             }
         }
-        r = requests.post(url, headers=self.headers, json=data_set)
+        r = requests.post(url, headers=self.headers, json=data_set,
+                          timeout=utl.REQUEST_TIMEOUT)
         return r
 
     def upload_data_amc(self, instance_id=''):
@@ -1871,8 +1873,8 @@ class AmzApi(object):
         r = requests.post(
             url,
             headers=self.headers,
-            json=body
-        )
+            json=body,
+            timeout=utl.REQUEST_TIMEOUT)
         return r
 
     def upload_data(self):
