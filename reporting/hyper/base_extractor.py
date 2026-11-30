@@ -274,7 +274,7 @@ class BaseExtractor(ABC):
             raise Exception("Invalid SQL identifier: {} - exceeded max allowed length: {}".format(sql_identifier, maxlength))
 
         # char_whitelist = re.compile("^[A-Za-z0-9_-.]*$")
-        char_whitelist = re.compile("\A[\w\.\-]*\Z")
+        char_whitelist = re.compile(r"\A[\w\.\-]*\Z")
         if char_whitelist.match(sql_identifier) is None:
             raise Exception("Invalid SQL identifier: {} - found invalid characters".format(sql_identifier))
 

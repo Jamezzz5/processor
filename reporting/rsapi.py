@@ -100,7 +100,8 @@ class RsApi(object):
         return self.headers
 
     def get_id(self):
-        r = requests.get(self.games_url, headers=self.headers)
+        r = requests.get(self.games_url, headers=self.headers,
+                         timeout=utl.REQUEST_TIMEOUT)
         response = r.json()
         if 'games' in response:
             self.game_id = [x['id'] for x in response['games']
@@ -177,7 +178,7 @@ class RsApi(object):
             request_method = requests.post
         else:
             request_method = requests.get
-        self.r = request_method(url, **kwargs)
+        self.r = request_method(url, timeout=utl.REQUEST_TIMEOUT, **kwargs)
         return self.r
 
     def make_request(self, url, method, body=None, params=None,
@@ -256,7 +257,8 @@ class RsApi(object):
         return df
 
     def check_get_name(self, results, acc_col, success_msg, failure_msg):
-        r = requests.get(self.games_url, headers=self.headers)
+        r = requests.get(self.games_url, headers=self.headers,
+                         timeout=utl.REQUEST_TIMEOUT)
         if r.status_code == 403:
             msg = "Error 403: verify that the API Key is correct."
             row = [acc_col, ' '.join([failure_msg, msg]), False]

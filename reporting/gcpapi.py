@@ -53,15 +53,15 @@ class GcpApi(object):
         self.refresh_token = self.config['refresh_token']
         self.refresh_url = self.config['refresh_url']
         self.bucket_name = self.config['bucket_name']
-        self.config_list = [self.config, self.client_id, self.client_secret,
-                            self.refresh_token, self.refresh_url]
+        self.config_list = [('client_id', self.client_id),
+                            ('client_secret', self.client_secret),
+                            ('refresh_token', self.refresh_token),
+                            ('refresh_url', self.refresh_url)]
 
     def check_config(self):
-        for item in self.config_list:
-            if item == '':
-                logging.warning('{} not in GCP config file.'
-                                'Aborting.'.format(item))
-                sys.exit(0)
+        if not utl.check_blank_config(self.config_list, self.config_file,
+                                      'GCP'):
+            sys.exit(0)
 
     def refresh_client_token(self, extra, attempt=1):
         try:

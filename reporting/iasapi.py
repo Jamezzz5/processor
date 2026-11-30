@@ -6,6 +6,7 @@ import pandas as pd
 import datetime as dt
 import reporting.utils as utl
 import selenium.common.exceptions as ex
+from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 
@@ -112,7 +113,7 @@ class IasApi(object):
         for input_val, input_elem, btn_elem in user_pass:
             self.sw.wait_for_elem_load(
                 input_elem, selector=self.sw.select_xpath)
-            elem = self.browser.find_element_by_xpath(input_elem)
+            elem = self.browser.find_element(By.XPATH, input_elem)
             elem.send_keys(input_val)
             self.sw.random_delay(0.3, 1)
             self.sw.wait_for_elem_load(btn_elem, selector=self.sw.select_xpath)
@@ -148,7 +149,7 @@ class IasApi(object):
                 self.sw.browser.refresh()
         self.sw.click_on_xpath(sel_xpath)
         search_xpath = '//*[@id="TeamSwitcher"]'
-        elem = self.browser.find_element_by_xpath(search_xpath)
+        elem = self.browser.find_element(By.XPATH, search_xpath)
         elem.send_keys(self.advertiser)
         ad_xpath = '/html/body/div[2]/div[2]/div/div/div[2]/div/div'
         self.sw.click_on_xpath(ad_xpath)
@@ -162,7 +163,7 @@ class IasApi(object):
         """
         xpath = '//input[@data-testid="text-input"]'
         self.sw.wait_for_elem_load(xpath, selector=self.sw.select_xpath)
-        report = self.browser.find_element_by_xpath(xpath)
+        report = self.browser.find_element(By.XPATH, xpath)
         today = dt.datetime.today().strftime('%Y%m%d')
         sd = sd.strftime('%Y%m%d')
         report_name = '{}_{}_{}'.format(sd, today, self.campaign)
@@ -181,7 +182,7 @@ class IasApi(object):
         self.sw.click_on_xpath(range_xpath)
         container_xp = (
             "//div[@role='listbox']//div[contains(@style,'overflow: auto')]")
-        container = self.browser.find_element_by_xpath(container_xp)
+        container = self.browser.find_element(By.XPATH, container_xp)
         scroll = "arguments[0].scrollTop = arguments[0].scrollTop + 100;"
         self.browser.execute_script(scroll, container)
         cust_xpath = "//div[starts-with(normalize-space(.), 'Custom range')]"
@@ -226,7 +227,7 @@ class IasApi(object):
             f' | //button[normalize-space()="{day_no_pad}" and not(@disabled)]'
         )
         self.sw.wait_for_elem_load(day_xpath, selector=self.sw.select_xpath)
-        elem = self.browser.find_element_by_xpath(day_xpath)
+        elem = self.browser.find_element(By.XPATH, day_xpath)
         self.sw.browser.execute_script(
             "arguments[0].scrollIntoView({block:'center', inline:'center'});",
             elem
@@ -265,7 +266,7 @@ class IasApi(object):
             for dim in range(dimensions_in_row):
                 dim_xpath = '{}[{}]/div/div/span'.format(row_xpath, dim + 1)
                 try:
-                    elem = self.browser.find_element_by_xpath(dim_xpath)
+                    elem = self.browser.find_element(By.XPATH, dim_xpath)
                 except ex.NoSuchElementException:
                     continue
                 elem_val = elem.get_attribute('innerHTML')
@@ -300,7 +301,7 @@ class IasApi(object):
         input_xpath = ('//div[contains(@class,"IASModal_modal")]'
                        '//input[@data-testid="search-input"]')
         self.sw.wait_for_elem_load(input_xpath, selector=self.sw.select_xpath)
-        elem = self.browser.find_element_by_xpath(input_xpath)
+        elem = self.browser.find_element(By.XPATH, input_xpath)
         self.sw.send_keys_wrapper(elem, self.campaign)
         self.sw.xpath_from_id_and_click('checkbox-input-check-all')
         filter_xpath = ("//button[.//span[starts-with(normalize-space(.), "
@@ -317,7 +318,7 @@ class IasApi(object):
         checkbox_xpath = (
             '//div[@data-testid="dropdown-title"]'
             '//input[@data-testid="checkbox-input" and not(@disabled)]')
-        checkboxes = self.browser.find_elements_by_xpath(checkbox_xpath)
+        checkboxes = self.browser.find_elements(By.XPATH, checkbox_xpath)
         for cb in checkboxes[:metric_groups]:
             self.browser.execute_script("arguments[0].click();", cb)
 
@@ -391,7 +392,7 @@ class IasApi(object):
             if report_row == 1:
                 self.sw.wait_for_elem_load(
                     a_xpath, selector=self.sw.select_xpath)
-            elem = self.browser.find_element_by_xpath(a_xpath)
+            elem = self.browser.find_element(By.XPATH, a_xpath)
             row_report_name = elem.get_attribute('innerHTML')
             if row_report_name == report_name:
                 break

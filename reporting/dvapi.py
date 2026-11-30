@@ -8,6 +8,7 @@ import pandas as pd
 import datetime as dt
 import reporting.utils as utl
 import selenium.common.exceptions as ex
+from selenium.webdriver.common.by import By
 
 
 class DvApi(object):
@@ -125,14 +126,14 @@ class DvApi(object):
         user_pass = [(self.username, '//*[@id="username"]'),
                      (self.password, '//*[@id="password"]')]
         for item in user_pass:
-            elem = self.browser.find_element_by_xpath(item[1])
+            elem = self.browser.find_element(By.XPATH, item[1])
             elem.send_keys(item[0])
         login_xpaths = ['//*[@id="Login"]']
         for xpath in login_xpaths:
             self.click_on_xpath(xpath, sleep=5)
 
     def click_on_xpath(self, xpath, sleep=2):
-        self.browser.find_element_by_xpath(xpath).click()
+        self.browser.find_element(By.XPATH, xpath).click()
         time.sleep(sleep)
 
     def get_cal_month(self, desired_date=None):
@@ -141,7 +142,8 @@ class DvApi(object):
         month_xpath = '{}[2]'.format(cal_xpath)
         cal_date_xpath = '{}[1]'.format(cal_xpath)
         for x in range(12):
-            cur_month = self.browser.find_element_by_xpath(cal_date_xpath).text
+            cur_month = self.browser.find_element(
+                By.XPATH, cal_date_xpath).text
             cur_month_dt = dt.datetime.strptime(cur_month, '%b %Y')
             if (cur_month_dt.month < desired_date.month and
                     cur_month_dt.year == desired_date.year):
@@ -158,7 +160,7 @@ class DvApi(object):
                 xpath = '//*[@id="mat-datepicker-0"]/div/mat-month-view/' \
                         'table/tbody/tr[{}]/td[{}]'.format(row, col)
                 try:
-                    value = self.browser.find_element_by_xpath(xpath).text
+                    value = self.browser.find_element(By.XPATH, xpath).text
                 except:
                     break
                 if str(value) == str(date.day):
@@ -189,7 +191,7 @@ class DvApi(object):
                  'div[2]/dvl-table-rb/dvl-data-table-rb/div/div[2]/mat-table/'
                  'mat-row[{}]/mat-cell[2]/a').format(row_num)
         try:
-            value = self.browser.find_element_by_xpath(xpath).text
+            value = self.browser.find_element(By.XPATH, xpath).text
         except ex.NoSuchElementException as e:
             logging.warning('Could not get element, attempt {}'
                             ' error: {}'.format(attempt, e))
@@ -226,7 +228,7 @@ class DvApi(object):
                  'div[2]/dvl-table-rb/dvl-data-table-rb/div/div[2]/mat-table/'
                  'mat-row[{}]/mat-cell[8]/div/span[6]/a').format(row)
         try:
-            elem = self.browser.find_element_by_xpath(xpath)
+            elem = self.browser.find_element(By.XPATH, xpath)
         except:
             attempt += 1
             if attempt > 15:
@@ -317,7 +319,7 @@ class DvApi(object):
                 self.click_on_xpath(xpath)
             except:
                 logging.warning('Could not click on xpath trying all.')
-                all_elem = self.browser.find_elements_by_xpath(xpath)
+                all_elem = self.browser.find_elements(By.XPATH, xpath)
                 for elem_idx, elem in enumerate(all_elem):
                     try:
                         elem.click()
@@ -332,7 +334,7 @@ class DvApi(object):
         logging.info('Setting filters for {}'.format(value))
         campaigns = value.split(',')
         xpath = '(//input[@data-placeholder="Search"])[3]'
-        elem = self.browser.find_element_by_xpath(xpath)
+        elem = self.browser.find_element(By.XPATH, xpath)
         for c in campaigns:
             elem.send_keys(c)
             time.sleep(5)
@@ -347,7 +349,7 @@ class DvApi(object):
         for x in range(start_check, end_check):
             xpath = '//*[@id="mat-checkbox-{}"]/label/span[2]'.format(x)
             try:
-                value = self.browser.find_element_by_xpath(xpath).text
+                value = self.browser.find_element(By.XPATH, xpath).text
             except:
                 break
             if str(value) in self.dimensions:
@@ -387,7 +389,7 @@ class DvApi(object):
         for x in range(start_check, end_check):
             xpath = '//*[@id="mat-checkbox-{}"]/label/span[2]'.format(x)
             try:
-                value = self.browser.find_element_by_xpath(xpath).text
+                value = self.browser.find_element(By.XPATH, xpath).text
             except:
                 if tab > last_tab:
                     break
@@ -395,14 +397,14 @@ class DvApi(object):
                     tab += 1
                     xpath = '//*[@id="mat-tab-label-0-{}"]/div'.format(tab)
                     self.click_on_xpath(xpath, sleep=5)
-                    value = self.browser.find_element_by_xpath(xpath).text
+                    value = self.browser.find_element(By.XPATH, xpath).text
             if str(value) in self.metrics:
                 self.click_on_metric(xpath)
 
     def give_report_name(self, sd):
         xpath = ('//*[@id="reportBuilderForm"]/mat-card/rc-title-bar/div[1]/'
                  'dvl-header/div[2]/div[1]/input')
-        report = self.browser.find_element_by_xpath(xpath)
+        report = self.browser.find_element(By.XPATH, xpath)
         today = dt.datetime.today().strftime('%Y%m%d')
         sd = sd.strftime('%Y%m%d')
         self.report_name = '{}_{}_{}_{}'.format(today, sd, self.campaign,

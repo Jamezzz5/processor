@@ -83,7 +83,7 @@ class InnApi(object):
             request_method = requests.get
         try:
             r = request_method(url, headers=headers, json=json_body, data=data,
-                               params=params)
+                               params=params, timeout=utl.REQUEST_TIMEOUT)
         except requests.exceptions.ConnectionError as e:
             attempt += 1
             if attempt > 100:

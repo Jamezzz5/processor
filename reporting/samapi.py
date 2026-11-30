@@ -155,9 +155,11 @@ class SamApi(object):
 
     def raw_request(self, method, url, body=None, header=None):
         if method == 'post':
-            self.r = requests.post(url, json=body, headers=header)
+            self.r = requests.post(url, json=body, headers=header,
+                                   timeout=utl.REQUEST_TIMEOUT)
         elif method == 'get':
-            self.r = requests.get(url, headers=header)
+            self.r = requests.get(url, headers=header,
+                                  timeout=utl.REQUEST_TIMEOUT)
         return self.r
 
     def get_raw_data(self, report_id):

@@ -177,7 +177,7 @@ class Analyze(object):
         if miss_cols:
             logging.warning('Df does not have cols {}'.format(miss_cols))
             return False
-        df = df.groupby(plan_names).apply(
+        df = df.groupby(plan_names)[[dctc.PNC, vmc.cost]].apply(
             lambda x: 0 if x[dctc.PNC].sum() == 0 else
             x[vmc.cost].sum() / x[dctc.PNC].sum())
         f_df = df[df > 1]
@@ -346,6 +346,10 @@ class Analyze(object):
             filter_col = data_filter[0]
             filter_val = data_filter[1]
             if filter_col in df.columns:
+                if pd.api.types.is_datetime64_any_dtype(df[filter_col]):
+                    filter_val = pd.to_datetime(
+                        pd.Series(filter_val), format='mixed',
+                        errors='coerce').dropna()
                 df = df[df[filter_col].isin(filter_val)]
             else:
                 logging.warning('{} not in df columns'.format(filter_col))
@@ -2574,9 +2578,9 @@ class GetPacingAnalysis(AnalyzeBase):
             no_date_map, self.proj_completion_col] = 'Greater than 1 Year'
         col = self.proj_completion_col
         s = df[col].astype("object")
-        df[col] = (
-            s.replace([np.inf, -np.inf, np.datetime64("NaT"), "NaT"], np.nan)
-            .fillna("Greater than 1 Year"))
+        df[col] = utl.fill_na(utl.replace_listed(
+            s, [np.inf, -np.inf, np.datetime64("NaT"), "NaT"], np.nan),
+            "Greater than 1 Year")
         df = df[final_cols]
         return df
 

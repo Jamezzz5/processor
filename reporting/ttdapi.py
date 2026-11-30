@@ -109,7 +109,8 @@ class TtdApi(object):
         payload = {'Login': login, 'Password': password}
         headers = {'Content-Type': 'application/json'}
         try:
-            r = requests.post(auth_url, headers=headers, json=payload)
+            r = requests.post(auth_url, headers=headers, json=payload,
+                              timeout=utl.REQUEST_TIMEOUT)
             if r.status_code == 200:
                 token = r.json().get('Token')
                 if not token:
@@ -142,7 +143,8 @@ class TtdApi(object):
         auth_url = "{0}/authentication".format(url)
         userpass = {'Login': self.login, 'Password': self.password}
         self.headers = {'Content-Type': 'application/json'}
-        r = requests.post(auth_url, headers=self.headers, json=userpass)
+        r = requests.post(auth_url, headers=self.headers, json=userpass,
+                          timeout=utl.REQUEST_TIMEOUT)
         if r.status_code != 200:
             logging.error('Failed to authenticate with error code: {} '
                           'Error: {}'.format(r.status_code, r.content))
@@ -176,7 +178,8 @@ class TtdApi(object):
                 'PageStartIndex': i * 99,
                 'PageSize': 100
             }
-            r = requests.post(rep_url, headers=self.headers, json=payload)
+            r = requests.post(rep_url, headers=self.headers, json=payload,
+                              timeout=utl.REQUEST_TIMEOUT)
             raw_data = json.loads(r.content)
             if 'Result' in raw_data:
                 result_data = raw_data['Result']
@@ -242,7 +245,8 @@ class TtdApi(object):
                 logging.warning('Could not retrieve url, returning blank df.')
                 self.df = pd.DataFrame()
             else:
-                r = requests.get(dl_url, headers=self.headers)
+                r = requests.get(dl_url, headers=self.headers,
+                                 timeout=utl.REQUEST_TIMEOUT)
                 self.df = self.get_df_from_response(r)
         return self.df
 
@@ -284,7 +288,8 @@ class TtdApi(object):
                 'PageStartIndex': i * 99,
                 'PageSize': 100
             }
-            r = requests.post(rep_url, headers=self.headers, json=payload)
+            r = requests.post(rep_url, headers=self.headers, json=payload,
+                              timeout=utl.REQUEST_TIMEOUT)
             raw_data = json.loads(r.content)
             if 'Result' in raw_data:
                 partner_id = raw_data['Result'][0]['PartnerId']
@@ -317,7 +322,8 @@ class TtdApi(object):
                 'PageStartIndex': i * 99,
                 'PageSize': 100
             }
-            r = requests.post(rep_url, headers=self.headers, json=payload)
+            r = requests.post(rep_url, headers=self.headers, json=payload,
+                              timeout=utl.REQUEST_TIMEOUT)
             raw_data = json.loads(r.content)
             if 'Result' in raw_data:
                 result_list = raw_data['Result']
@@ -368,7 +374,8 @@ class TtdApi(object):
                 'NameContains': self.report_name,
                 'PageSize': 100
             }
-            r = requests.post(rep_url, headers=self.headers, json=payload)
+            r = requests.post(rep_url, headers=self.headers, json=payload,
+                              timeout=utl.REQUEST_TIMEOUT)
             raw_data = json.loads(r.content)
             if 'Result' in raw_data:
                 result_list = raw_data['Result']
@@ -446,7 +453,7 @@ class TtdApi(object):
         headers = {'TTD-Auth': self.query_token}
         r = requests.post(self.query_url,
                           json={'query': query, 'variables': variables},
-                          headers=headers)
+                          headers=headers, timeout=utl.REQUEST_TIMEOUT)
         if r.status_code != 200 or not r.json()['data']:
             check = False
         return check
@@ -622,12 +629,14 @@ class TtdApi(object):
         """
         headers = {'TTD-Auth': self.query_token}
         body = {'query': query, 'variables': {'advId': candidate_id}}
-        r = requests.post(self.query_url, json=body, headers=headers)
+        r = requests.post(self.query_url, json=body, headers=headers,
+                          timeout=utl.REQUEST_TIMEOUT)
         request = r.json()
         if request.get('data') is None:
             self.query_token = self.get_new_token(self.login, self.password)
             headers = {'TTD-Auth': self.query_token}
-            r = requests.post(self.query_url, json=body, headers=headers)
+            r = requests.post(self.query_url, json=body, headers=headers,
+                              timeout=utl.REQUEST_TIMEOUT)
             request = r.json()
         if r.status_code != 200 and 'Unauthorized' in r.text:
             logging.warning('Checking if {} is advertiser failed with '
@@ -670,7 +679,8 @@ class TtdApi(object):
                 'parentId': parent_id,
                 'cursor': cursor}
             body = {'query': query, 'variables': variables}
-            r = requests.post(self.query_url, json=body,  headers=headers)
+            r = requests.post(self.query_url, json=body,  headers=headers,
+                              timeout=utl.REQUEST_TIMEOUT)
             if r.status_code != 200:
                 msg = 'Getting {} for {} {} failed, retrying.'.format(
                     child_name, parent_name, parent_id)
@@ -720,7 +730,8 @@ class TtdApi(object):
         for _ in range(10000):
             variables['reportingCursor'] = cursor
             body = {'query': query, 'variables': variables}
-            r = requests.post(self.query_url, json=body,  headers=headers)
+            r = requests.post(self.query_url, json=body,  headers=headers,
+                              timeout=utl.REQUEST_TIMEOUT)
             data = r.json()['data']
             page = data['creative']['reporting']['creativePerformanceReporting']
             page_info = page['pageInfo']
@@ -763,7 +774,8 @@ class TtdApi(object):
             'advertiserId': advertiser_id,
             'cursor': cursor}
         body = {'query': query, 'variables': variables}
-        r = requests.post(self.query_url, json=body, headers=headers)
+        r = requests.post(self.query_url, json=body, headers=headers,
+                          timeout=utl.REQUEST_TIMEOUT)
         edges = r.json()['data']['advertiser']['creatives']['edges']
         for creative_edge in edges:
             creative_node = creative_edge['node']
@@ -863,7 +875,8 @@ class TtdApi(object):
                 'reportingCursor': reporting_cursor,
             }
             body = {'query': query, 'variables': variables}
-            r = requests.post(self.query_url, json=body, headers=headers)
+            r = requests.post(self.query_url, json=body, headers=headers,
+                              timeout=utl.REQUEST_TIMEOUT)
             if r.status_code != 200:
                 logging.warning('Request Failed: {}'.format(r.status_code))
                 error_response_count = self.response_error(

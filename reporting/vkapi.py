@@ -94,7 +94,8 @@ class VkApi(object):
 
     def get_dicts(self, method):
         url = self.create_url(method)
-        r = requests.get(url, params=self.base_params)
+        r = requests.get(url, params=self.base_params,
+                         timeout=utl.REQUEST_TIMEOUT)
         data = r.json()['response']
         return data
 
@@ -124,7 +125,7 @@ class VkApi(object):
         adids = list(adids.keys())
         params = self.get_url_params(True, sd, ed, adids)
         url = self.create_url('ads.getStatistics')
-        self.r = requests.get(url, params=params)
+        self.r = requests.get(url, params=params, timeout=utl.REQUEST_TIMEOUT)
         if self.r.status_code == 200:
             self.df = self.data_to_df(self.r)
         else:

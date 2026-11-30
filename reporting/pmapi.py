@@ -9,6 +9,7 @@ import datetime as dt
 from urllib.parse import urlencode
 import reporting.utils as utl
 import selenium.common.exceptions as ex
+from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 
 
@@ -148,8 +149,8 @@ class PmApi(object):
     def otp_prompted(self):
         """Whether the page is asking for a one-time passcode."""
         try:
-            fields = self.browser.find_elements_by_name(
-                self.site['otp_name'])
+            fields = self.browser.find_elements(
+                By.NAME, self.site['otp_name'])
         except ex.WebDriverException:
             return False
         return any(f.is_displayed() for f in fields)
@@ -220,7 +221,7 @@ class PmApi(object):
             '{}.'.format(self.config_file))
 
     def find_elem(self, xpath):
-        elem = self.browser.find_element_by_xpath(xpath)
+        elem = self.browser.find_element(By.XPATH, xpath)
         return elem
 
     def close_pop_up(self):
@@ -352,8 +353,8 @@ class PmApi(object):
     def get_size_spend(self, element):
         element.click()
         self.browser.implicitly_wait(10)
-        dialogue_box = self.browser.find_element_by_xpath(
-            "//*[@class=\"creative-dialog-metrics\"]")
+        dialogue_box = self.browser.find_element(
+            By.XPATH, "//*[@class=\"creative-dialog-metrics\"]")
         html = dialogue_box.get_attribute('innerHTML')
         size_loc = html.find('Dimensions &amp; Type</h2>')
         if size_loc == -1:
@@ -365,18 +366,18 @@ class PmApi(object):
         spend_loc = html.find('Spend: ')
         spend = html[(spend_loc + len('Spend: ')):]
         spend = spend.split('</div>')[0]
-        close = self.browser.find_element_by_xpath(
-            '//*[@class=\"icon-32 large-x-grey dialog-close-x\"]')
+        close = self.browser.find_element(
+            By.XPATH, '//*[@class=\"icon-32 large-x-grey dialog-close-x\"]')
         close.click()
         return size, spend
 
     def get_pm_creatives(self, urls, sizes, spends):
-        element = self.browser.find_element_by_xpath(
-            '//*[@id="top-creatives-grid"]')
+        element = self.browser.find_element(
+            By.XPATH, '//*[@id="top-creatives-grid"]')
         html = element.get_attribute('innerHTML')
         try:
-            creative_elements = self.browser.find_elements_by_xpath(
-                "//*[@class=\"creative-snapshot-cover\"]")
+            creative_elements = self.browser.find_elements(
+                By.XPATH, "//*[@class=\"creative-snapshot-cover\"]")
         except ex.NoSuchElementException:
             logging.warning('No creatives found.')
             return urls, sizes, spends
@@ -391,12 +392,13 @@ class PmApi(object):
             spends.append(spend)
 
     def search_and_view_ispot(self):
-        elem = self.browser.find_element_by_xpath('//*[@id="search-term"]')
+        elem = self.browser.find_element(By.XPATH, '//*[@id="search-term"]')
         elem.send_keys(self.ispot_title)
         elem.send_keys(Keys.RETURN)
 
         try:
-            elem = self.browser.find_element_by_xpath('//*[@class="view-all"]')
+            elem = self.browser.find_element(
+                By.XPATH, '//*[@class="view-all"]')
             elem.click()
         except (ex.NoSuchElementException, ex.
                 ElementClickInterceptedException):
@@ -406,15 +408,15 @@ class PmApi(object):
         ispot_url = 'https://www.ispot.tv/search/'
         self.browser.get(ispot_url)
         try:
-            elem = self.browser.find_element_by_xpath(
-                '//*[@id="cookie-consent-close-btn"]')
+            elem = self.browser.find_element(
+                By.XPATH, '//*[@id="cookie-consent-close-btn"]')
             elem.click()
         except ex.NoSuchElementException:
             pass
         self.search_and_view_ispot()
         while True:
-            ads = self.browser.find_elements_by_xpath(
-                '//li[@class="ad-thumbnails__item"]/a')
+            ads = self.browser.find_elements(
+                By.XPATH, '//li[@class="ad-thumbnails__item"]/a')
             hrefs = []
             for ad in ads:
                 if self.ispot_title in ad.text.lower():
@@ -422,15 +424,16 @@ class PmApi(object):
 
             for href in hrefs:
                 self.browser.get(href)
-                elem = self.browser.find_element_by_xpath(
-                    '//video[@id="video-main"]/source')
+                elem = self.browser.find_element(
+                    By.XPATH, '//video[@id="video-main"]/source')
                 url = elem.get_attribute("src")
                 self.browser.execute_script("window.history.go(-1)")
                 urls.append(url)
                 sizes.append("")
                 spends.append("0.000001")
             try:
-                elem = self.browser.find_element_by_xpath('//*[@class="next"]')
+                elem = self.browser.find_element(
+                    By.XPATH, '//*[@class="next"]')
                 elem.click()
             except ex.NoSuchElementException:
                 break

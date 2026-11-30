@@ -14,8 +14,10 @@ config_path = utl.config_path
 
 tsc_exceptions = tsc.server.endpoint.exceptions
 retry_errors = (tsc_exceptions.ServerResponseError,
+                tsc_exceptions.FailedSignInError,
                 tsc_exceptions.InternalServerError,
                 tsc_exceptions.NonXMLResponseError,
+                tsc_exceptions.RedirectError,
                 requests.exceptions.RequestException)
 
 
@@ -58,14 +60,13 @@ class TabApi(object):
         self.password = self.config['password']
         self.site = self.config['site']
         self.datasource = self.config['datasource']
-        self.config_list = [self.config, self.username, self.password,
-                            self.site, self.datasource]
+        self.config_list = [('username', self.username),
+                            ('password', self.password),
+                            ('site', self.site),
+                            ('datasource', self.datasource)]
 
     def check_config(self):
-        for item in self.config_list:
-            if item == '':
-                logging.warning('{} not in Tableau config file.  '
-                                'Aborting.'.format(item))
+        utl.check_blank_config(self.config_list, self.config_file, 'Tableau')
 
     def set_headers(self):
         self.headers = {'Content-Type': 'application/json',
@@ -95,9 +96,11 @@ class TabApi(object):
     def make_request(self, url, request_type='get', resp_key=None,
                      json_data=None, attempt=1):
         if request_type == 'get':
-            r = requests.get(url, headers=self.headers)
+            r = requests.get(url, headers=self.headers,
+                             timeout=utl.REQUEST_TIMEOUT)
         else:
-            r = requests.post(url, json=json_data, headers=self.headers)
+            r = requests.post(url, json=json_data, headers=self.headers,
+                              timeout=utl.REQUEST_TIMEOUT)
         if r and resp_key and resp_key not in r.json():
             logging.warning('Attempt {}, {} not in response: '
                             '{}'.format(attempt, resp_key, r.json()))
@@ -231,6 +234,8 @@ class TabApi(object):
 
     def publish_object(self, db, object_name='auto_processor',
                        object_type='datasource'):
+        """Publish the datasource, embedding the DB credentials, or a
+        workbook, which reads its data through that datasource."""
         tableau_auth, server = self.get_tsc_auth()
         with server.auth.sign_in(tableau_auth):
             publish_mode = tsc.Server.PublishMode.Overwrite
@@ -238,24 +243,23 @@ class TabApi(object):
                 if project.name == 'dev-test':
                     project_id = project.id
                     break
+            pub_kwargs = {}
             if object_type == 'datasource':
                 tsc_object = tsc.DatasourceItem
                 ser_object = server.datasources
                 ext_object = '.hyper'
+                pub_kwargs['connection_credentials'] = (
+                    tsc.ConnectionCredentials(
+                        name=db.config['USER'], password=db.config['PASS'],
+                        embed=True))
             elif object_type == 'workbook':
                 tsc_object = tsc.WorkbookItem
                 ser_object = server.workbooks
                 ext_object = '.twbx'
             pub_obj = tsc_object(project_id)
-            connection = tsc.ConnectionItem()
-            connection.server_address = db.config['HOST']
-            connection.server_port = db.config['PORT']
-            conn_cred = tsc.ConnectionCredentials(
-                name=db.config['USER'], password=db.config['PASS'], embed=True)
-            connection.connection_credentials = conn_cred
             published_obj = ser_object.publish(
                 pub_obj, '{}{}'.format(object_name, ext_object),
-                mode=publish_mode, connection_credentials=conn_cred)
+                mode=publish_mode, **pub_kwargs)
             logging.info('Object published with name: {}'.format(
                 published_obj.name))
             return True

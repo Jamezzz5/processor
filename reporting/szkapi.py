@@ -129,7 +129,8 @@ class SzkApi(object):
         else:
             request_method = requests.get
         try:
-            r = request_method(url, headers=headers, json=json_body, data=data)
+            r = request_method(url, headers=headers, json=json_body, data=data,
+                               timeout=utl.REQUEST_TIMEOUT)
         except requests.exceptions.SSLError:
             raise
         except requests.exceptions.ConnectionError as e:
