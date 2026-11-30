@@ -45,15 +45,16 @@ class FTP(object):
         self.ftp_file = self.config['FTP_FILE']
         self.username = self.config['USERNAME']
         self.password = self.config['PASSWORD']
-        self.config_list = [self.ftp, self.ftp_path, self.ftp_file,
-                            self.username, self.password]
+        self.config_list = [('FTP', self.ftp_host),
+                            ('FTP_PATH', self.ftp_path),
+                            ('FTP_FILE', self.ftp_file),
+                            ('USERNAME', self.username),
+                            ('PASSWORD', self.password)]
 
     def check_config(self):
-        for item in self.config_list:
-            if item == '':
-                logging.warning('{} not in FTP config file.  '
-                                'Aborting.'.format(item))
-                sys.exit(0)
+        if not utl.check_blank_config(self.config_list, self.config_file,
+                                      'FTP'):
+            sys.exit(0)
 
     def ftp_init(self):
         self.ftp = ftplib.FTP_TLS(self.ftp_host)

@@ -64,7 +64,8 @@ class PixApi(object):
         for domain in domain_list:
             url = '{}{}'.format(self.url, domain)
             try:
-                response = requests.get(url, headers=headers)
+                response = requests.get(url, headers=headers,
+                                        timeout=utl.REQUEST_TIMEOUT)
                 response.raise_for_status()
                 data = response.json()
             except requests.exceptions.RequestException as e:

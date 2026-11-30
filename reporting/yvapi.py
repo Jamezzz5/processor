@@ -313,7 +313,7 @@ class YvApi(object):
 
     def get_advertisers(self):
         url = self.ad_manager_url + self.ad_ids_url
-        r = requests.get(url, headers=self.header)
+        r = requests.get(url, headers=self.header, timeout=utl.REQUEST_TIMEOUT)
         r = r.json()
         df = pd.DataFrame(data=r['response'])
         return df
@@ -335,7 +335,8 @@ class YvApi(object):
         url = self.ad_manager_url + self.campaigns_url
         params = {'accountId': self.advertiser,
                   'query': self.campaign_filter}
-        r = requests.get(url, headers=self.header, params=params)
+        r = requests.get(url, headers=self.header, params=params,
+                         timeout=utl.REQUEST_TIMEOUT)
         r = r.json()
         df = pd.DataFrame(data=r['response'])
         return df

@@ -16,6 +16,7 @@ import select
 import zipfile
 import logging
 import subprocess
+import warnings
 import urllib.request
 import requests
 import pandas as pd
@@ -35,7 +36,6 @@ import http.client as http_client
 import selenium.common.exceptions as ex
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
-from selenium.webdriver.remote.remote_connection import RemoteConnection
 
 
 
@@ -67,6 +67,7 @@ placement_col = 'Placement'
 placement_parts = 16
 placement_vendor_part = 1
 placement_campaign_part = 15
+REQUEST_TIMEOUT = (10, 300)
 
 
 def dir_check(directory):
@@ -275,10 +276,59 @@ def write_file(df, file_name, atomic=False):
         return False
 
 
+def utc_now():
+    """Now as naive UTC, what the deprecated ``datetime.utcnow`` gave."""
+    return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+
+
 def exceldate_to_datetime(excel_date):
     epoch = dt.datetime(1899, 12, 30)
     delta = dt.timedelta(hours=round(excel_date * 24))
     return epoch + delta
+
+
+def _reinferred(obj, method, *args):
+    """``obj.<method>(*args)`` re-typed as pandas 2 does, without its
+    pandas 3 downcasting warning."""
+    with pd.option_context('future.no_silent_downcasting', True):
+        result = getattr(obj, method)(*args)
+    return result.infer_objects()
+
+
+def fill_na(obj, value):
+    """``obj.fillna(value)`` with the dtypes pandas 2 gives it."""
+    return _reinferred(obj, 'fillna', value)
+
+
+def fill_forward(obj):
+    """``obj.ffill()`` with the dtypes pandas 2 gives it."""
+    return _reinferred(obj, 'ffill')
+
+
+def replace_listed(obj, to_replace, *value):
+    """``obj.replace`` with the dtypes pandas 2 gives it, for a list or
+    flat dict ``to_replace`` only."""
+    return _reinferred(obj, 'replace', to_replace, *value)
+
+
+def concat_rows(frames, **kwargs):
+    """``pd.concat(frames, **kwargs)`` typed as pandas 2 does (an empty or
+    all-NA frame decides no dtype), without its pandas 3 warning."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            'ignore', 'The behavior of DataFrame concatenation with empty',
+            FutureWarning)
+        return pd.concat(frames, **kwargs)
+
+
+def set_cell(df, index, col, value):
+    """``df.loc[index, col] = value``, first widening a numeric ``col``
+    to object for a value that is neither a number nor blank."""
+    if (col in df.columns and not pd.isna(value)
+            and not pd.api.types.is_number(value)
+            and pd.api.types.is_numeric_dtype(df[col].dtype)):
+        df[col] = df[col].astype(object)
+    df.loc[index, col] = value
 
 
 def string_to_date(my_string):
@@ -385,7 +435,7 @@ def data_to_type(df, float_col=None, date_col=None, str_col=None, int_col=None,
     for col in float_col:
         if col not in df:
             continue
-        df[col] = df[col].fillna(0)
+        df[col] = fill_na(df[col], 0)
         df[col] = df[col].astype('U')
         df[col] = df[col].apply(lambda x: x.replace('$', ''))
         df[col] = df[col].apply(lambda x: x.replace(',', ''))
@@ -394,7 +444,7 @@ def data_to_type(df, float_col=None, date_col=None, str_col=None, int_col=None,
     for col in date_col:
         if col not in df:
             continue
-        df[col] = df[col].replace(['1/0/1900', '1/1/1970'], '0')
+        df[col] = replace_listed(df[col], ['1/0/1900', '1/1/1970'], '0')
         if fill_empty:
             df[col] = (
                 df[col]
@@ -402,7 +452,7 @@ def data_to_type(df, float_col=None, date_col=None, str_col=None, int_col=None,
                 .where(df[col].notna(), dt.date.today())
             )
         else:
-            df[col] = df[col].fillna(pd.Timestamp('nat'))
+            df[col] = fill_na(df[col], pd.Timestamp('nat'))
         df[col] = df[col].astype('U')
         df[col] = df[col].apply(lambda x: string_to_date(x))
         df[col] = pd.to_datetime(df[col], errors='coerce').dt.normalize()
@@ -599,6 +649,10 @@ def add_header(df, header, first_row):
 
 
 def add_dummy_header(df, header_len, location='head'):
+    """``df`` with ``header_len`` rows of its column names above it (or
+    below, for ``'foot'``), standing in for a raw file's banner rows."""
+    if not header_len and location in ('head', 'foot'):
+        return df.reset_index(drop=True)
     cols = df.columns
     dummy_df = pd.DataFrame(data=[cols] * header_len, columns=cols)
     if location == 'head':
@@ -1356,7 +1410,7 @@ class TimedStep(object):
         self.start = self.rows = self.status = self.error = None
 
     def __enter__(self):
-        self.record['started_at'] = dt.datetime.utcnow().strftime(
+        self.record['started_at'] = utc_now().strftime(
             '%Y-%m-%dT%H:%M:%S.%f')
         _write_json(self.file_name,
                     _read_json(self.file_name, []) + [self.record])
@@ -1541,7 +1595,7 @@ class ChromeService(wd.chrome.service.Service):
     """chromedriver's service, waiting on its process to exit after
     ``/shutdown`` rather than polling its port.
 
-    selenium 4.2 re-dials ``localhost`` with one-second sleeps between
+    selenium re-dials ``localhost`` with one-second sleeps between
     tries, and on Windows each refused dial stalls a further second per
     address, so every quit cost one to two seconds of waiting on a
     driver that is gone in milliseconds. ``stop()`` still terminates
@@ -1990,7 +2044,7 @@ class SeleniumWrapper(object):
         major_version = chrome_version.split('.')[0]
         url = (f'https://googlechromelabs.github.io/chrome-for-testing/'
                f'known-good-versions-with-downloads.json')
-        r = requests.get(url)
+        r = requests.get(url, timeout=REQUEST_TIMEOUT)
         for version in r.json()['versions']:
             if version['version'].startswith(major_version):
                 driver_version =  version['version']
@@ -2004,7 +2058,7 @@ class SeleniumWrapper(object):
         url = 'https://storage.googleapis.com/chrome-for-testing-public/'
         file_name = 'chromedriver-win64.zip'
         url = '{}{}/win64/{}'.format(url, version, file_name)
-        response = requests.get(url)
+        response = requests.get(url, timeout=REQUEST_TIMEOUT)
         with open(file_name, "wb") as file:
             file.write(response.content)
         dir_check(self.driver_path)
@@ -2022,8 +2076,8 @@ class SeleniumWrapper(object):
 
     def create_browser(self, co):
         """Chrome via the locally downloaded driver when one exists
-        (kept current by the retry in ``init_browser`` whenever Chrome
-        auto-updates past the driver), else whatever is on PATH."""
+        (kept current by the retry in ``init_browser``), else Selenium
+        Manager's, with its usage stats off and our command timeout."""
         local_driver = os.path.join(
             self.driver_path, 'chromedriver-win64', 'chromedriver.exe')
         service_kwargs = {}
@@ -2032,8 +2086,10 @@ class SeleniumWrapper(object):
         if self.display:
             service_kwargs['env'] = dict(os.environ,
                                          DISPLAY=self.display.name)
+        os.environ.setdefault('SE_AVOID_STATS', 'true')
         browser = wd.Chrome(service=ChromeService(**service_kwargs),
                             options=co)
+        browser.command_executor.client_config.timeout = self.command_timeout
         self.send_commands_once(browser)
         return browser
 
@@ -2161,7 +2217,6 @@ class SeleniumWrapper(object):
         return co
 
     def init_browser(self, headless):
-        RemoteConnection.set_timeout(self.command_timeout)
         download_path = os.path.join(os.getcwd(), 'tmp')
         co = self.chrome_options(self.launch_args(headless), download_path)
         try:
@@ -2500,7 +2555,7 @@ class SeleniumWrapper(object):
         for x in range(attempts):
             cur_elem = elem
             if xpath:
-                cur_elem = self.browser.find_element_by_xpath(xpath)
+                cur_elem = self.browser.find_element(By.XPATH, xpath)
             try:
                 self.click_on_elem(cur_elem, sleep)
             except (ex.ElementNotInteractableException,
@@ -3040,7 +3095,7 @@ class SeleniumWrapper(object):
         logging.info('Getting screenshot from {} and '
                      'saving to {}.'.format(url, file_name))
         self.go_to_url(url, sleep=10)
-        elem = self.browser.find_element_by_xpath(xpath)
+        elem = self.browser.find_element(By.XPATH, xpath)
         elem.screenshot(file_name)
 
     @staticmethod
@@ -3524,7 +3579,7 @@ class SeleniumWrapper(object):
             except (ex.ElementNotInteractableException,
                     ex.StaleElementReferenceException) as e:
                 if elem_xpath:
-                    elem = self.browser.find_element_by_xpath(elem_xpath)
+                    elem = self.browser.find_element(By.XPATH, elem_xpath)
                 elem_sent = self.click_error(elem, e)
             if elem_sent:
                 break
@@ -3545,7 +3600,7 @@ class SeleniumWrapper(object):
                 break
             except ex.StaleElementReferenceException as e:
                 logging.warning(e)
-                elem = self.browser.find_element_by_xpath(elem_xpath)
+                elem = self.browser.find_element(By.XPATH, elem_xpath)
                 time.sleep(.1)
         return elem_type
 
@@ -3556,7 +3611,7 @@ class SeleniumWrapper(object):
             if '-selectized' in elem_xpath or '-liquid' in elem_xpath:
                 elem_xpath = self.resolve_select_id(elem_xpath)
             elem_xpath = self.get_xpath_from_id(elem_xpath)
-        elem = self.browser.find_element_by_xpath(elem_xpath)
+        elem = self.browser.find_element(By.XPATH, elem_xpath)
         is_liquid = self.liquid_xpath in elem_xpath
         clear_specified = len(item) > 2 and item[2] == 'clear'
         if clear_existing:
@@ -3580,7 +3635,7 @@ class SeleniumWrapper(object):
             '/span[contains(@class, "lq-btn-clear")]')
         for _ in range(5):
             try:
-                matches = elem.find_elements_by_xpath(clear_x)
+                matches = elem.find_elements(By.XPATH, clear_x)
                 break
             except ex.StaleElementReferenceException as e:
                 logging.warning(e)
@@ -3759,8 +3814,8 @@ class SeleniumWrapper(object):
         action_chains.drag_and_drop(elem, target).perform()
 
     def get_element_order(self, elem1_id, elem2_id):
-        elem1 = self.browser.find_element_by_id(elem1_id)
-        elem2 = self.browser.find_element_by_id(elem2_id)
+        elem1 = self.browser.find_element(By.ID, elem1_id)
+        elem2 = self.browser.find_element(By.ID, elem2_id)
         first_element_position = self.browser.execute_script(
             "return arguments[0].getBoundingClientRect().top", elem1)
         second_element_position = self.browser.execute_script(
@@ -4029,7 +4084,7 @@ class SeleniumWrapper(object):
 
         """
         search_id = 'tableSearchInput{}Table'.format(table_name)
-        search_elem = self.browser.find_element_by_id(search_id)
+        search_elem = self.browser.find_element(By.ID, search_id)
         search_elem.clear()
         if search_val:
             self.submit_form(form_names=[search_id], submit_id=submit_id,

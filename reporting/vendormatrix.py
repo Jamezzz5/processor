@@ -168,7 +168,7 @@ class VendorMatrix(object):
         self.vm_change(idx, col, new_value)
 
     def vm_change(self, index, col, new_value):
-        self.vm_df.loc[index, col] = new_value
+        utl.set_cell(self.vm_df, index, col, new_value)
 
     def get_all_data_sources(self, default_param=None):
         data_sources = self.get_import_data_sources(default_param=default_param)
@@ -838,7 +838,7 @@ class ImportConfig(object):
         up_idx = self.matrix_df.index[
             self.matrix_df[vmc.vendorkey] == old_vk][0]
         for col in [vmc.startdate, vmc.apifields]:
-            self.matrix_df.loc[up_idx, col] = import_dict[col]
+            utl.set_cell(self.matrix_df, up_idx, col, import_dict[col])
         new_vk = old_vk
         old_name = old_import_dict[self.name]
         new_name = import_dict[self.name]

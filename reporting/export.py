@@ -408,10 +408,10 @@ class DB(object):
                             self.schema]
 
     def check_config(self):
-        for item in self.config_list:
-            if item == '':
-                logging.warning(item + 'not in DB config file.  Aborting.')
-                sys.exit(0)
+        names = ('USER', 'PASS', 'HOST', 'PORT', 'DATABASE', 'SCHEMA')
+        if not utl.check_blank_config(zip(names, self.config_list),
+                                      self.configfile, 'DB'):
+            sys.exit(0)
 
     def close(self):
         """Return the checked-out connection to the pool, rolling back
@@ -492,11 +492,10 @@ class DB(object):
         self.connect()
         command = """
                   DELETE FROM {0}.{1}
-                   WHERE {0}.{1}.{2} IN ({3}) AND {0}.{1}.{4} IN ({5})
-                  """.format(self.schema, table, where_col, where_val,
-                             where_col2,
+                   WHERE {0}.{1}.{2} = %s AND {0}.{1}.{3} IN ({4})
+                  """.format(self.schema, table, where_col, where_col2,
                              ', '.join(['%s'] * len(where_vals2)))
-        self.cursor.execute(command, where_vals2)
+        self.cursor.execute(command, [int(where_val)] + list(where_vals2))
         self.connection.commit()
 
     def read_rds_two_where(self, table, select_col, where_col, where_val,
@@ -505,18 +504,18 @@ class DB(object):
         if select_col == where_col:
             command = """
                       SELECT {0}.{1}.{2} FROM {0}.{1}
-                       WHERE {0}.{1}.{3} IN ({4}) AND {0}.{1}.{5} IN ({6})
+                       WHERE {0}.{1}.{3} IN ({4}) AND {0}.{1}.{5} = %s
                       """.format(self.schema, table, select_col, where_col,
                                  ', '.join(['%s'] * len(where_val)),
-                                 where_col2, where_val2)
+                                 where_col2)
         else:
             command = """
                       SELECT {0}.{1}.{2}, {0}.{1}.{3} FROM {0}.{1}
-                       WHERE {0}.{1}.{3} IN ({4}) AND {0}.{1}.{5} IN ({6})
+                       WHERE {0}.{1}.{3} IN ({4}) AND {0}.{1}.{5} = %s
                       """.format(self.schema, table, select_col, where_col,
                                  ', '.join(['%s'] * len(where_val)),
-                                 where_col2, where_val2)
-        self.cursor.execute(command, where_val)
+                                 where_col2)
+        self.cursor.execute(command, list(where_val) + [int(where_val2)])
         data = self.cursor.fetchall()
         if select_col == where_col:
             data = pd.DataFrame(data=data, columns=[select_col])
@@ -592,14 +591,14 @@ class DB(object):
                    FROM (VALUES {3})
                    AS c({4})
                    WHERE c.{5} = t.{5}
-                   AND t.{6} = {7}
+                   AND t.{6} = %s
                   """.format(self.schema, table,
                              (', '.join(x + ' = c.' + x
                               for x in [where_col] + set_cols)),
                              ', '.join(['%s'] * len(set_vals)),
                              ', '.join([where_col] + set_cols),
-                             where_col, where_col2, where_val2)
-        self.cursor.execute(command, set_vals)
+                             where_col, where_col2)
+        self.cursor.execute(command, list(set_vals) + [int(where_val2)])
         self.connection.commit()
 
     @staticmethod

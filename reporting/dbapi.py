@@ -184,10 +184,9 @@ class DbApi(object):
         :param fields: The API_FIELDS values from the vendor matrix
         :return:
         """
-        self.start_time = round((sd - dt.datetime.utcfromtimestamp(0))
-                                .total_seconds() * 1000)
-        self.end_time = round((ed - dt.datetime.utcfromtimestamp(0))
-                              .total_seconds() * 1000)
+        epoch = dt.datetime(1970, 1, 1)
+        self.start_time = round((sd - epoch).total_seconds() * 1000)
+        self.end_time = round((ed - epoch).total_seconds() * 1000)
         groups = list(self.base_groups)
         metrics = list(self.base_metrics)
         self.query_type = 'STANDARD'

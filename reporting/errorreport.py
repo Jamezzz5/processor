@@ -74,7 +74,8 @@ class ErrorReport(object):
             self.merge_df = pd.merge(
                 self.df[cols_to_merge], self.dictionary,
                 on=self.merge_col, how='left', indicator=True)
-        data_err = self.merge_df[self.merge_df['_merge'] == 'left_only']
+        data_err = self.merge_df[
+            self.merge_df['_merge'] == 'left_only'].copy()
         if self.pn is None:
             merge_col = [self.merge_col]
         else:

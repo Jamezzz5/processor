@@ -74,7 +74,8 @@ class QtApi(object):
                   ('client_secret', self.password),
                   ('scope', 'api_access read_reports'),
                   ('grant_type', 'client_credentials'))
-        r = requests.post(self.token_url, data=params, headers=token_header)
+        r = requests.post(self.token_url, data=params, headers=token_header,
+                          timeout=utl.REQUEST_TIMEOUT)
         token = r.json()
         logging.info('Access token retrieved')
         return token
@@ -111,7 +112,8 @@ class QtApi(object):
         logging.info('Getting data from {} to {}'.format(sd, ed))
         params = {'from': sd, 'to': ed}
         for i in range(1,10):
-            r = requests.post(req_url, headers=self.header, json=params)
+            r = requests.post(req_url, headers=self.header, json=params,
+                              timeout=utl.REQUEST_TIMEOUT)
             if 'data' in r.json():
                 tdf = pd.DataFrame(r.json()['data'])
                 logging.info('Data downloaded, returning df')
