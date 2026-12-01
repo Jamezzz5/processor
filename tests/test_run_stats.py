@@ -12,6 +12,7 @@ import pytest
 import pandas as pd
 
 import processor.reporting.utils as utl
+import processor.reporting.fbapi as fbapi
 import processor.reporting.importhandler as ih
 import processor.reporting.vmcolumns as vmc
 import reporting.utils as other_utl
@@ -201,6 +202,23 @@ class TestTimedStep:
             counter.emit(logging.LogRecord(
                 'x', logging.WARNING, '', 0, text, (), None))
         assert (counter.warnings, counter.rate_limited) == (5, 4)
+
+
+def test_fatal_facebook_error_ends_on_what_facebook_said():
+    """The step keeps the last ERROR line as the run's cause, so the
+    fatal branch must end on Facebook's sentence, not its bare code."""
+    said = ('(#3018) The start date of the time range cannot be beyond '
+            '37 months from the current date')
+    error = SimpleNamespace(_api_error_code=3018, _http_status=400,
+                            _api_error_message=said)
+    counter = utl.StepLogCounter()
+    logging.getLogger().addHandler(counter)
+    try:
+        with pytest.raises(SystemExit):
+            fbapi.FbApi().request_error(error)
+    finally:
+        logging.getLogger().removeHandler(counter)
+    assert counter.last_error == f'Facebook error: {said}'
 
 
 def test_filter_record_crosses_the_two_module_objects():

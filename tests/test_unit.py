@@ -736,6 +736,11 @@ class _FakeS3(object):
 
 
 class TestUtils:
+    def test_string_to_date_survives_a_number_shaped_like_a_date(self):
+        """A metric in the date column is not a date, and not a crash."""
+        assert utl.string_to_date('2894.125') is pd.NaT
+        assert utl.string_to_date('11.23.26') == dt.datetime(2026, 11, 23)
+
     def test_utc_now_is_naive_utc(self):
         now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
         assert abs(utl.utc_now() - now) < dt.timedelta(seconds=5)
@@ -1238,23 +1243,29 @@ class TestUtils:
         for col in [str_col, float_col, date_col, int_col]:
             assert pd.testing.assert_series_equal(df[col], ndf[col]) is None
 
-    def test_selenium_wrapper(self):
+    def test_selenium_wrapper(self, tmp_path):
+        test_url = _write_page(tmp_path, 'article.html', ARTICLE_PAGE)
         sw = utl.SeleniumWrapper()
-        test_url = 'https://example.com/'
-        sw.go_to_url(test_url, sleep=1)
-        assert test_url in sw.browser.current_url
-        assert sw.headless is True
-        sw.quit()
+        try:
+            assert sw.go_to_url(test_url, sleep=0)
+            assert sw.browser.current_url == test_url
+            assert sw.browser.title == 'Tab title | Example'
+            assert sw.headless is True
+        finally:
+            sw.quit()
 
-    @requires_local_browser
-    def test_screenshot(self):
-        sw = utl.SeleniumWrapper(headless=False)
-        test_url = 'https://example.com/'
-        file_name = 'test.png'
-        sw.take_screenshot(test_url, file_name=file_name)
-        assert os.path.isfile(file_name)
-        os.remove(file_name)
-        sw.quit()
+    def test_screenshot(self, tmp_path):
+        test_url = _write_page(tmp_path, 'article.html', ARTICLE_PAGE)
+        image = tmp_path / 'article.png'
+        sw = utl.SeleniumWrapper()
+        try:
+            sw.take_screenshot(test_url, file_name=image, sleep=0)
+            assert sw.browser.title == 'Tab title | Example'
+            with Image.open(image) as capture:
+                assert capture.format == 'PNG'
+                capture.verify()
+        finally:
+            sw.quit()
 
     def test_command_timeout(self):
         """Driver commands are capped on the client side, below
@@ -1286,14 +1297,17 @@ class TestUtils:
                 executor.execute(Command.QUIT, {'sessionId': 'x'})
         assert len(driver.held) == 1
 
-    def test_go_to_url_restarts_dead_session(self, monkeypatch):
+    def test_go_to_url_restarts_dead_session(self, tmp_path, monkeypatch):
         """A hung driver is replaced, not retried into another hang."""
+        url = _write_page(tmp_path, 'article.html', ARTICLE_PAGE)
         sw = utl.SeleniumWrapper()
         first_browser = sw.browser
         monkeypatch.setattr(sw.browser, 'get', _raise_read_timeout)
         try:
-            assert sw.go_to_url('https://example.com/', sleep=1)
+            assert sw.go_to_url(url, sleep=0)
             assert sw.browser is not first_browser
+            assert sw.browser.current_url == url
+            assert sw.browser.title == 'Tab title | Example'
         finally:
             sw.quit()
 

@@ -332,6 +332,17 @@ def set_cell(df, index, col, value):
 
 
 def string_to_date(my_string):
+    """Parse one cell of a date column; a value shaped like a date
+    that is not one (a metric such as ``2894.125`` mapped to the date
+    column) becomes ``NaT`` instead of ending the run."""
+    try:
+        return _string_to_date(my_string)
+    except ValueError:
+        logging.warning(f'Could not parse date: {my_string}')
+        return pd.NaT
+
+
+def _string_to_date(my_string):
     month_list = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
                   'Jul', 'Aug', 'Sept', 'Oct', 'Nov', 'Dec']
     if ('/' in my_string and my_string[-4:][:2] != '20' and
