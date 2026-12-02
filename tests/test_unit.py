@@ -8021,6 +8021,30 @@ class TestPlatformReach:
         assert merged['Impressions'].dropna().tolist() == [100] * 7
         assert handler.merge_df(*args)[whole].dropna().empty
 
+    def test_set_start_casts_a_string_merge_window(self):
+        """A merge window stored as a string on the matrix still clips
+        the pull start to the window, like its int."""
+        sd, ed = dt.datetime(2026, 1, 1), dt.datetime(2026, 1, 30)
+        clipped = ih.ImportHandler.set_start(sd, ed, '7')
+        assert clipped == dt.datetime(2026, 1, 23)
+        assert ih.ImportHandler.set_start(dt.datetime(2026, 1, 27),
+                                          ed, '7') == dt.datetime(2026, 1, 27)
+        assert ih.ImportHandler.set_start(sd, ed, float('nan')) == sd
+
+    def test_merge_window_string_behaves_like_its_int(self, tmp_path):
+        """A merge window stored as a string on the matrix clips the same
+        rows as its int, instead of crashing the card's merge."""
+        path = tmp_path / 'raw.csv'
+        pd.DataFrame({'Date': ['2026-01-05', '2026-01-25'],
+                      'Impressions': [1, 2]}).to_csv(path, index=False)
+        new = pd.DataFrame({'Date': ['2026-01-29'], 'Impressions': [3]})
+        handler = ih.ImportHandler('all', None)
+        args = (new, str(path), ['Date'], dt.datetime(2026, 1, 23),
+                dt.datetime(2026, 1, 30), 0, 0)
+        merged = handler.merge_df(*args, '7')
+        assert merged['Impressions'].tolist() == [1, 3]
+        assert merged.equals(handler.merge_df(*args, 7))
+
     def test_whole_file_card_keeps_a_report_the_pull_left_empty(
             self, tmp_path, monkeypatch):
         """A card without a merge rewrites its file each run, so it carries
