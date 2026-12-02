@@ -8046,6 +8046,40 @@ class TestPlatformReach:
         handler.output_source(new, params, step, [whole, daily])
         assert whole not in pd.read_csv(path)
 
+    def test_api_call_trims_a_string_apimerge_start(self, monkeypatch):
+        """The card's merge window comes from the vendor matrix as a
+        string; the trimmed start still reaches the pull and reach."""
+        api = _ReachApi()
+        start, end = dt.datetime(2026, 1, 1), dt.datetime(2026, 1, 30)
+        params = {vmc.apifile: 'x.json', vmc.startdate: start,
+                  vmc.enddate: end, vmc.apifields: ['Campaign'],
+                  vmc.apimerge: '7'}
+        matrix = types.SimpleNamespace(vendor_set=lambda vk: dict(params))
+        handler = ih.ImportHandler('all', matrix)
+        monkeypatch.setattr(
+            handler, 'output_source',
+            lambda df, p, step, reach_cols=None, kept_rows=None: None)
+        handler.api_call('API_Reach', api)
+        trimmed = end - dt.timedelta(days=7)
+        assert api.calls == [
+            ('data', trimmed, end, ['Campaign', utl.no_reach_field]),
+            ('reach', start, end, ['Campaign'])]
+
+    def test_merge_accepts_a_string_apimerge(self, tmp_path):
+        """The vendor matrix reads its merge window as a string, so the
+        merge's cutoff still drops only the old rows past it."""
+        old = pd.DataFrame({'Date': ['2026-01-10', '2026-01-20'],
+                            'Impressions': [1, 2]})
+        path = tmp_path / 'raw.csv'
+        old.to_csv(path, index=False)
+        new = pd.DataFrame({'Date': ['2026-01-29', '2026-01-30'],
+                            'Impressions': [5, 6]})
+        handler = ih.ImportHandler('all', None)
+        merged = handler.merge_df(
+            new, str(path), ['Date'], dt.datetime(2026, 1, 23),
+            dt.datetime(2026, 1, 30), 0, 0, '7')
+        assert merged['Impressions'].dropna().tolist() == [1, 2, 5, 6]
+
 
 class TestDictRelational:
     """A relation is a left join on its key, so a blank or repeated key
