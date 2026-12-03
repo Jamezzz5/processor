@@ -8268,11 +8268,188 @@ def test_a_short_bold_header_never_breaks_mid_word():
     header = ['Activation', 'Where']
     rows = [['Rooftop sign over the arena ' * 4, 'US'],
             ['Tram livery in two depots ' * 4, 'AU']]
-    widths = gsapi._table_widths(header, rows, 4000000, 12, 10)
+    widths = gsapi._table_fit(header, rows, 4000000, ((12, 10),)).widths
     bold = gsapi._longest_word_emu(['Where'], 12, gsapi.HEAD_GLYPH_RATIO)
     assert widths[1] >= int(bold)
     assert widths[1] > gsapi._longest_word_emu(['Where'], 12)
     assert sum(widths) == 4000000
+
+
+COPY_HEADER = ['Copy', 'Channel', 'Headline', 'Body', 'Description', 'CTA',
+               'Impressions', 'Clicks', 'CTR', 'Spend']
+COPY_CHANNELS = ['Facebook', 'Instagram', 'TikTok', 'YouTube', 'Reddit',
+                 'Snapchat', 'Pinterest']
+COPY_TOKEN = 'HH6_Launch_Trailer_30s_Cutdown'
+
+
+def _copy_rows(copy='Launch'):
+    """Seven copy-table rows, the longest call to action only in the
+    later ones."""
+    return [[copy, channel, 'Harbor Heist VI arrives on console',
+             'The award-winning heist saga is out now. Rally your crew '
+             'and crack the vault before the tide turns.',
+             'Out now on every console',
+             'Shop Now' if index < 4 else 'Preorder Now', '1,204,381',
+             '18,442', '1.53%', '$12,480.22']
+            for index, channel in enumerate(COPY_CHANNELS)]
+
+
+def _word_emu(cells, font_pt, glyph=gsapi.GLYPH_WIDTH_RATIO):
+    return int(gsapi._longest_word_emu(cells, font_pt, glyph))
+
+
+def _drawn_tables(api):
+    """``{table id: ((head pt, body pt), widths, row heights)}``."""
+    tables = {}
+    for style in _sent(api, 'updateTextStyle'):
+        if 'cellLocation' in style:
+            sizes, _, _ = tables.setdefault(style['objectId'],
+                                            ({}, [], []))
+            sizes[style['cellLocation']['rowIndex'] > 0] = style['style'][
+                'fontSize']['magnitude']
+    for column in _sent(api, 'updateTableColumnProperties'):
+        tables[column['objectId']][1].append(
+            column['tableColumnProperties']['columnWidth']['magnitude'])
+    for row in _sent(api, 'updateTableRowProperties'):
+        tables[row['objectId']][2].append(
+            row['tableRowProperties']['minRowHeight']['magnitude'])
+    return {table: ((sizes[False], sizes[True]), widths, heights)
+            for table, (sizes, widths, heights) in tables.items()}
+
+
+class TestGsApiWideTable:
+    """A table too wide for its words sets a step smaller."""
+
+    KIT = gsapi.GsApi
+    WIDTH = KIT.story_chart_box(False, False)[2]
+    WIDE_PT = (KIT.TABLE_WIDE_HEAD_PT, KIT.TABLE_WIDE_BODY_PT)
+
+    def test_a_wide_table_steps_down_to_columns_that_hold_its_words(self):
+        rows = _copy_rows()
+        fit = self.KIT.table_fit(COPY_HEADER, rows, self.WIDTH)
+        assert fit.fits and fit[1:3] == self.WIDE_PT == (10, 9)
+        assert sum(fit.widths) == self.WIDTH
+        for index, (head, width) in enumerate(zip(COPY_HEADER, fit.widths)):
+            assert width >= _word_emu([head], 10, gsapi.HEAD_GLYPH_RATIO)
+            assert width >= _word_emu([row[index] for row in rows], 9)
+        assert fit.widths[3] == max(fit.widths), 'the prose takes the slack'
+
+    def test_words_that_cannot_fit_split_by_length_under_whole_headers(self):
+        rows = _copy_rows(COPY_TOKEN)
+        fit = self.KIT.table_fit(COPY_HEADER, rows, self.WIDTH)
+        assert not fit.fits and fit[1:3] == self.WIDE_PT
+        assert sum(fit.widths) == self.WIDTH
+        floors = [_word_emu([head], 10, gsapi.HEAD_GLYPH_RATIO)
+                  for head in COPY_HEADER]
+        assert all(width >= floor
+                   for width, floor in zip(fit.widths, floors))
+        assert min(fit.widths) >= gsapi.TABLE_COL_MIN_EMU
+        assert fit.widths[0] == max(fit.widths)
+        copy, body = fit.widths[0], fit.widths[3]
+        assert copy > floors[0] and body > floors[3]
+        assert copy / body == pytest.approx(
+            _word_emu([COPY_TOKEN], 9) / _word_emu(['award-winning'], 9),
+            rel=1e-3)
+
+    def test_a_wide_table_pages_onto_fewer_slides(self):
+        rows = _copy_rows()
+        equal = gsapi.TableFit([self.WIDTH / 10] * 10,
+                               self.KIT.TABLE_HEAD_PT,
+                               self.KIT.TABLE_BODY_PT, False)
+        before = self.KIT.table_row_groups(COPY_HEADER, rows, False,
+                                           fit=equal)
+        after = self.KIT.table_row_groups(COPY_HEADER, rows, False)
+        assert [len(group) for group in before] == [1] * 7
+        assert len(after) < len(before)
+        assert [row for group in after for row in group] == rows
+
+    def test_every_part_draws_the_type_and_columns_it_was_paged_on(self):
+        rows = _copy_rows()
+        api = _proof_api(template=False)
+        api.add_table_slide('p', 'rb1', 'Copy in flight', COPY_HEADER, rows)
+        fit = api.table_fit(COPY_HEADER, rows, self.WIDTH)
+        groups = api.table_row_groups(COPY_HEADER, rows, False)
+        tables = list(_drawn_tables(api).values())
+        assert len(tables) == len(groups) == len(
+            _sent(api, 'createSlide')) > 1
+        assert [table[:2] for table in tables] == [
+            (self.WIDE_PT, fit.widths)] * len(groups)
+        head_h, heights = gsapi._table_heights(COPY_HEADER, rows, fit.widths,
+                                               *self.WIDE_PT)
+        assert [height for table in tables
+                for height in table[2][1:]] == heights
+        assert all(table[2][0] == head_h for table in tables)
+        body_h = self.KIT.story_chart_box(False, False)[3]
+        assert gsapi._fit_rows(rows, heights, int(
+            (body_h - head_h) * self.KIT.TABLE_FILL_SHARE)) == groups
+
+    def test_a_short_wide_table_does_not_set_larger_than_its_words_fit(self):
+        api = _proof_api(template=False)
+        api.add_table_slide('p', 'rb1', 'Copy in flight', COPY_HEADER,
+                            _copy_rows()[:1])
+        (sizes, widths, _), = _drawn_tables(api).values()
+        assert sizes == self.WIDE_PT
+        assert widths == api.table_fit(COPY_HEADER, _copy_rows()[:1],
+                                       self.WIDTH).widths
+
+    def test_a_table_that_fits_sets_as_it_did(self):
+        header = ['Partner', 'Net Cost', 'CPM']
+        rows = [['YouTube', '$88,210.50', '$7.47'],
+                ['DV360', '$41,022.00', '$9.12'],
+                ['Reddit', '$12,400.00', '$7.61']]
+        widths = [2618509, 3740727, 1870364]
+        assert self.KIT.table_fit(header, rows, self.WIDTH) == (
+            widths, self.KIT.TABLE_HEAD_PT, self.KIT.TABLE_BODY_PT, True)
+        assert [len(group) for group in self.KIT.table_row_groups(
+            header, rows * 3, False)] == [8, 1]
+        for body, sizes in ((rows, (14, 13)), (rows * 2, (12, 11))):
+            api = _proof_api(template=False)
+            api.add_table_slide('p', 'rb1', 'Spend', header, body)
+            (drawn, columns, _), = _drawn_tables(api).values()
+            assert (drawn, columns) == (sizes, widths)
+
+
+DOC_HEADING = {'selected': 'true', 'format': 'HEADING_3',
+               'text_style': {'bold': True, 'size': 11},
+               'para_style': {'keep_with_next': True}}
+DOC_TABLE = {'cols': ['Partner', 'Spend'],
+             'data': [{'Partner': 'Meta', 'Spend': '$1,000'}]}
+
+
+def _doc_item_ranges(item):
+    """``{fields: (start, end)}`` of the styles on a lone Doc item."""
+    styles = [body for request in gsapi.GsApi().doc_body_requests([item])
+              for kind, body in request.items()
+              if kind in ('updateParagraphStyle', 'updateTextStyle')]
+    return {style['fields']: (style['range']['startIndex'],
+                              style['range']['endIndex'])
+            for style in styles if style['range']['startIndex'] == 1}
+
+
+class TestGsApiDocBody:
+    """An item's styles reach its last letter before a newline or table."""
+
+    @pytest.mark.parametrize('message, length', [
+        ('Topline table', 13), ('Partner Pacing 🎯', 17), ('A', 1)])
+    def test_a_heading_is_styled_to_its_last_letter(self, message, length):
+        whole = dict.fromkeys(
+            ('namedStyleType', 'keepWithNext', 'bold,fontSize'),
+            (1, 1 + length))
+        heading = dict(DOC_HEADING, message=message)
+        assert _doc_item_ranges(dict(heading, data=DOC_TABLE)) == whole
+        assert _doc_item_ranges(heading) == whole
+
+    def test_an_empty_line_styles_its_newline(self):
+        assert _doc_item_ranges({'selected': 'true', 'message': ''}) == {
+            'namedStyleType': (1, 2)}
+
+    def test_rich_ranges_start_where_the_styled_text_does(self):
+        rich = {'text': 'Mix by partner', 'bold_ranges': [(0, 3)],
+                'bullet_ranges': []}
+        assert _doc_item_ranges(dict(DOC_HEADING, message='Mix', rich=rich,
+                                     data=DOC_TABLE)) == {
+            'namedStyleType': (1, 15), 'keepWithNext': (1, 15),
+            'bold,fontSize': (1, 15), 'bold': (1, 4)}
 
 
 class _RefusingGsApi(gsapi.GsApi):
@@ -8849,6 +9026,63 @@ class TestGsApiArtTheme:
             assert plate > height + 300000
         assert height > gsapi.GsApi.TITLE_BLOCK_H_EMU
         assert height >= 2 * 1.2 * 32 * 12700
+
+    LONG_SUBTITLE = ('Harbor Heist VI Competitive Analysis · Flight '
+                     'November 1 to November 30, 2026 · December 1, 2026')
+    ART_COVER = {'image_url': 'https://cdn/a.jpg'}
+
+    @staticmethod
+    def _cover_foot(subtitle, cover):
+        """``(boxes by shape id, subtitle pt)`` of a template cover."""
+        api = _painted_api()
+        api.paint_field(api.create_presentation('Deck'), ART_THEME)
+        api.create_title_slide('p', dict(
+            cover, title='Orbit', subtitle=subtitle, legal='Confidential.'))
+        size, = [style['style']['fontSize']['magnitude']
+                 for style in _sent(api, 'updateTextStyle')
+                 if style['objectId'] == 'rbtitles']
+        return {shape['objectId']: _box(shape['elementProperties'])
+                for shape in _sent(api, 'createShape')}, size
+
+    @pytest.mark.parametrize('cover', [ART_COVER, {}], ids=['art', 'plain'])
+    def test_a_wrapped_cover_subtitle_pushes_the_legal_line_down(self,
+                                                                 cover):
+        boxes, size = self._cover_foot(self.LONG_SUBTITLE, cover)
+        _, top, width, height = boxes['rbtitles']
+        assert size == gsapi.GsApi.COVER_SUBTITLE_PT[-1] == 12
+        assert gsapi._wrapped_lines(self.LONG_SUBTITLE, width, size,
+                                    gsapi.PROSE_GLYPH_RATIO) == 2
+        assert height >= 2 * 1.2 * size * 12700
+        assert boxes['rbtitlelegal'][1] >= top + height
+
+    def test_a_wrapped_cover_subtitle_stays_on_its_plate_and_page(self):
+        kit = gsapi.GsApi
+        boxes, _ = self._cover_foot(self.LONG_SUBTITLE, self.ART_COVER)
+        _, legal_top, _, legal_h = boxes['rbtitlelegal']
+        _, plate_top, _, plate_h = boxes['rbtitleplate']
+        assert boxes['rbtitlet'][1] == kit.TITLE_BLOCK_Y_EMU
+        assert plate_top + plate_h == (legal_top + legal_h
+                                       + kit.ART_PLATE_PAD_EMU)
+        boxes, _ = self._cover_foot(self.LONG_SUBTITLE, {})
+        short, _ = self._cover_foot('November 2026', {})
+        for plain in (boxes, short):
+            _, legal_top, _, legal_h = plain['rbtitlelegal']
+            assert legal_top + legal_h == (
+                kit.PAGE_H_EMU - kit.COVER_FOOT_CLEAR_EMU)
+        assert boxes['rbtitlet'][1] < short['rbtitlet'][1]
+
+    def test_a_one_line_cover_subtitle_sets_as_it_did(self):
+        kit = gsapi.GsApi
+        boxes, size = self._cover_foot('November 2026', self.ART_COVER)
+        top = kit.TITLE_BLOCK_Y_EMU + kit.TITLE_BLOCK_H_EMU
+        left = kit.PAGE_W_EMU - kit.MARGIN_EMU - kit.TITLE_BLOCK_W_EMU
+        assert size == 14
+        assert boxes['rbtitles'] == (left, top, kit.TITLE_BLOCK_W_EMU,
+                                     300000)
+        assert boxes['rbtitlelegal'] == (left, top + 300000,
+                                         kit.TITLE_BLOCK_W_EMU, 260000)
+        assert boxes['rbtitleplate'][3] == (
+            kit.TITLE_BLOCK_H_EMU + 560000 + 2 * kit.ART_PLATE_PAD_EMU)
 
 
 def test_a_cover_with_no_picture_sits_at_the_foot_with_its_mark():

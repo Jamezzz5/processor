@@ -417,23 +417,29 @@ def _weighted_widths(width, weights, mins):
     return widths
 
 
-def _table_widths(header, rows, width, head_pt, body_pt):
-    """EMU per column: each at least its longest word and the API's 32pt
-    floor, the rest by longest cell; equal when the floors overflow. A
-    bold header word is measured at :data:`HEAD_GLYPH_RATIO`."""
+TableFit = collections.namedtuple('TableFit', 'widths head_pt body_pt fits')
+
+
+def _table_fit(header, rows, width, sizes):
+    """The :class:`TableFit` at the first ``(head_pt, body_pt)`` of
+    ``sizes`` whose columns hold their longest words; else the last step,
+    split by longest word with every header whole."""
     if not header:
-        return []
+        return TableFit([], *sizes[0], True)
     columns = [[head] + [row[c] for row in rows if c < len(row)]
                for c, head in enumerate(header)]
-    mins = [max(TABLE_COL_MIN_EMU,
-                _longest_word_emu([head], head_pt, HEAD_GLYPH_RATIO),
-                _longest_word_emu(cells, body_pt)) / width
-            for head, *cells in columns]
-    if sum(mins) >= 1:
-        return [width / len(header)] * len(header)
-    weights = [min(max(len(str(cell or '')) for cell in column),
-                   TABLE_WIDTH_CAP_CHARS) for column in columns]
-    return _weighted_widths(width, weights, mins)
+    for head_pt, body_pt in sizes:
+        heads = [max(TABLE_COL_MIN_EMU, _longest_word_emu(
+            [head], head_pt, HEAD_GLYPH_RATIO)) / width for head in header]
+        mins = [max(head, _longest_word_emu(cells, body_pt) / width)
+                for head, (_, *cells) in zip(heads, columns)]
+        if sum(mins) < 1:
+            weights = [min(max(len(str(cell or '')) for cell in column),
+                           TABLE_WIDTH_CAP_CHARS) for column in columns]
+            return TableFit(_weighted_widths(width, weights, mins), head_pt,
+                            body_pt, True)
+    return TableFit(_weighted_widths(width, mins, heads), head_pt, body_pt,
+                    False)
 
 
 def _tile_block_heights(tile, width, sizes=TILE_TEXT_PT):
@@ -1047,6 +1053,7 @@ class GsApi(object):
     TITLE_BLOCK_H_EMU = 900000
     COVER_TITLE_PT = (36, 32, 28)
     COVER_PLAIN_TITLE_PT = (24, 20, 18)
+    COVER_SUBTITLE_PT = (14, 12)
     COVER_TITLE_SPACING = 115
     COVER_FOOT_CLEAR_EMU = 292100
     COVER_MARK_H_EMU = 1905000
@@ -1078,6 +1085,10 @@ class GsApi(object):
     TOC_PT = (14, 12)
     TABLE_HEAD_PT = 12
     TABLE_BODY_PT = 11
+    TABLE_WIDE_HEAD_PT = 10
+    TABLE_WIDE_BODY_PT = 9
+    TABLE_PT = ((TABLE_HEAD_PT, TABLE_BODY_PT),
+                (TABLE_WIDE_HEAD_PT, TABLE_WIDE_BODY_PT))
     TABLE_SHORT_ROWS = 6
     TABLE_SHORT_SHARE = 0.55
     TABLE_SHORT_HEAD_PT = 14
@@ -1132,18 +1143,22 @@ class GsApi(object):
                          glyph=PROSE_GLYPH_RATIO)
 
     @classmethod
+    def table_fit(cls, header, rows, width):
+        """The :class:`TableFit` a table sets on in ``width``."""
+        return _table_fit(header, rows, width, cls.TABLE_PT)
+
+    @classmethod
     def table_row_groups(cls, header, rows, dark, caption=None,
-                         narrative=False, stats=False, widths=None):
+                         narrative=False, stats=False, fit=None):
         """``rows`` split into the groups :meth:`add_table_slide` draws a
-        slide each, laid out on ``widths`` when a continuation keeps them;
-        rows take :data:`TABLE_FILL_SHARE` of the budget, since Slides
-        grows a wrapped cell past its height."""
+        slide each, laid out on the whole table's ``fit`` when a
+        continuation keeps it; rows take :data:`TABLE_FILL_SHARE` of the
+        budget, since Slides grows a wrapped cell past its height."""
         _, _, width, body_h = cls.story_chart_box(dark, bool(narrative),
                                                   bool(stats))
-        widths = widths or _table_widths(header, rows, width,
-                                         cls.TABLE_HEAD_PT, cls.TABLE_BODY_PT)
-        head_h, heights = _table_heights(header, rows, widths,
-                                         cls.TABLE_HEAD_PT, cls.TABLE_BODY_PT)
+        fit = fit or cls.table_fit(header, rows, width)
+        head_h, heights = _table_heights(header, rows, fit.widths,
+                                         fit.head_pt, fit.body_pt)
         budget = (body_h - cls._caption_reserve(caption, width, body_h)
                   - head_h)
         return _fit_rows(rows, heights, int(budget * cls.TABLE_FILL_SHARE))
@@ -1393,8 +1408,9 @@ class GsApi(object):
 
     def _template_title_slide(self, presentation_id, meta, slide_id,
                               colors):
-        """The template cover: title (or ``game_logo_url``) on a plate that
-        grows as it wraps, the publisher mark left, the house mark right."""
+        """The template cover: title (or ``game_logo_url``) and subtitle
+        on a plate that grows as either wraps, the legal line under both,
+        the publisher mark left, the house mark right."""
         reqs = [self._blank_slide_req(slide_id, 'title')]
         art = meta.get('image_url')
         reqs += self._art_field_reqs(slide_id, colors, art,
@@ -1403,7 +1419,13 @@ class GsApi(object):
         block_w = self.TITLE_BLOCK_W_EMU
         block_x = self.PAGE_W_EMU - self.MARGIN_EMU - block_w
         title = str(meta.get('title', '') or '')
+        subtitle = str(meta.get('subtitle', '') or '')
         sub_h, foot_h = 300000, 260000
+        sub = _fit_text(subtitle, block_w, self.PAGE_H_EMU,
+                        self.COVER_SUBTITLE_PT, max_lines=1,
+                        glyph=PROSE_GLYPH_RATIO)
+        if not sub.fits:
+            sub_h = max(sub_h, sub.height)
         foot = ' · '.join(s for s in (meta.get('brand', ''),
                                       meta.get('legal', '')) if s)
         title_pt = _ladder_pt(
@@ -1436,9 +1458,8 @@ class GsApi(object):
                 title_h, font_pt=title_pt, bold=True, align='END',
                 color=self.DECK_WHITE)
         reqs += self._text_box_reqs(
-            slide_id, f'{slide_id}s', meta.get('subtitle', ''),
-            block_x, sub_y, block_w, sub_h, font_pt=14,
-            align='END', color=self.DECK_MUTED_LIGHT)
+            slide_id, f'{slide_id}s', subtitle, block_x, sub_y, block_w,
+            sub_h, font_pt=sub.pt, align='END', color=self.DECK_MUTED_LIGHT)
         if foot:
             reqs += self._text_box_reqs(
                 slide_id, f'{slide_id}legal', foot, block_x, sub_y + sub_h,
@@ -2395,26 +2416,25 @@ class GsApi(object):
     def add_table_slide(self, presentation_id, slide_id, title, header,
                         body_rows, brand=None, caption=None, footer=None,
                         page=None, eyebrow=None, subhead=None,
-                        source=None, narrative=None, stats=None,
-                        col_widths=None):
+                        source=None, narrative=None, stats=None, fit=None):
         """Build a native table, continuing rows on the whole table's
-        ``col_widths`` before wrapped text overflows, with an optional
-        ``narrative`` rail and ``stats`` bar; a short table sets larger and
-        a full one's caption sits at the body's foot."""
+        ``fit`` before wrapped text overflows, with an optional
+        ``narrative`` rail and ``stats`` bar; a short table whose words
+        still fit sets larger and a full one's caption sits at the body's
+        foot."""
         cx, top, tw, body_h = self.story_chart_box(
             self.is_dark, bool(narrative), bool(stats))
-        widths = col_widths or _table_widths(
-            header, body_rows, tw, self.TABLE_HEAD_PT, self.TABLE_BODY_PT)
+        whole = fit or self.table_fit(header, body_rows, tw)
         groups = self.table_row_groups(header, body_rows, self.is_dark,
                                        caption, bool(narrative), bool(stats),
-                                       widths)
+                                       whole)
         if len(groups) > 1:
             for index, rows in enumerate(groups):
                 self.add_table_slide(
                     presentation_id, *self._part(slide_id, title, index),
                     header, rows, brand, caption, footer, page, eyebrow,
                     subhead=subhead, source=source, narrative=narrative,
-                    stats=stats, col_widths=widths)
+                    stats=stats, fit=whole)
             return slide_id
         colors = self._brand_colors(brand)
         full_h = self.PAGE_H_EMU - top - self.BODY_FOOT_EMU
@@ -2425,15 +2445,16 @@ class GsApi(object):
                                           source=source)
         reserve = self._caption_reserve(caption, tw, body_h)
         budget = body_h - reserve
-        head_pt, body_pt = self.TABLE_HEAD_PT, self.TABLE_BODY_PT
+        widths, head_pt, body_pt, _ = whole
         head_h, heights = _table_heights(header, body_rows, widths, head_pt,
                                          body_pt)
         ty = top
-        if (not col_widths and len(body_rows) <= self.TABLE_SHORT_ROWS
-                and head_h + sum(heights) < self.TABLE_SHORT_SHARE * budget):
-            head_pt, body_pt = (self.TABLE_SHORT_HEAD_PT,
-                                self.TABLE_SHORT_BODY_PT)
-            widths = _table_widths(header, body_rows, tw, head_pt, body_pt)
+        short_pt = ((self.TABLE_SHORT_HEAD_PT, self.TABLE_SHORT_BODY_PT),)
+        if (not fit and len(body_rows) <= self.TABLE_SHORT_ROWS
+                and head_h + sum(heights) < self.TABLE_SHORT_SHARE * budget
+                and (short := _table_fit(header, body_rows, tw,
+                                         short_pt)).fits):
+            widths, head_pt, body_pt, _ = short
             head_h, heights = _table_heights(header, body_rows, widths,
                                              head_pt, body_pt,
                                              self.TABLE_SHORT_ROW_MIN_EMU)
@@ -4259,15 +4280,15 @@ class GsApi(object):
             text = rich['text'] if rich and rich.get('text') \
                 else item['message']
             if text or not media:
-                if newline and media not in ('table', 'cells'):
+                ends_line = newline and media not in ('table', 'cells')
+                if ends_line:
                     text = f'{text}\n'
                 if text:
                     request.append({'insertText': {
                         'location': {'index': index}, 'text': text}})
                     style = item.get('format') or self.text_format
-                    end_ind = index + self.utf16_len(text) - 1
-                    if end_ind <= index:
-                        end_ind = index + 1
+                    styled = text[:-1] if ends_line else text
+                    end_ind = index + max(self.utf16_len(styled), 1)
                     format_request.append(
                         self.get_format_req(index, end_ind, style))
                     if not text_only:
