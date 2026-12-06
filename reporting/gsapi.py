@@ -3320,7 +3320,9 @@ class GsApi(object):
 
     def _total_bar_reqs(self, slide_id, total, x, y, w, colors):
         """The full-width bar under the role cards: an accent value over
-        its label."""
+        its label; a non-dict ``total`` is the bare value."""
+        if not isinstance(total, dict):
+            total = {'value': total, 'label': ''}
         reqs = self._card_reqs(slide_id, f'{slide_id}tr', x, y, w,
                                self.ROLE_TOTAL_H_EMU, colors)
         reqs += self._text_box_reqs(

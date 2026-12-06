@@ -8245,6 +8245,33 @@ class TestTikApiAdIds:
         assert api.ad_id_list == []
 
 
+class TestGsApiRoleCards:
+    """A computed form's total can reach the deck as a bare value."""
+
+    def test_a_bare_total_draws_as_the_total_bar_value(self):
+        """A non-dict total reaches the bar as its value, not its label."""
+        api = _painted_api()
+        api.add_role_cards_slide(
+            'p', 'rc1', 'Roles',
+            [{'head': 'Planner', 'cards': [
+                {'value': '92%', 'label': 'on plan'}]}],
+            total='94% on plan')
+        texts = {r['objectId']: r['text']
+                 for r in _sent(api, 'insertText')}
+        assert texts['rc1tv'] == '94% on plan'
+        assert 'rc1tl' not in texts
+        api.slides_batch_update.reset_mock()
+        api.add_role_cards_slide(
+            'p', 'rc2', 'Roles',
+            [{'head': 'Media', 'cards': [
+                {'value': '91%', 'label': 'on plan'}]}],
+            total={'value': '94%', 'label': 'Blended'})
+        texts = {r['objectId']: r['text']
+                 for r in _sent(api, 'insertText')}
+        assert texts['rc2tv'] == '94%'
+        assert texts['rc2tl'] == 'Blended'
+
+
 def _slides_api(monkeypatch):
     """A ``GsApi`` and the list its Slides requests land in."""
     api = gsapi.GsApi.__new__(gsapi.GsApi)
