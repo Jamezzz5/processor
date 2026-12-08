@@ -1516,9 +1516,10 @@ class TitleNarrative(Base):
         Index('ix_title_narrative_week', 'week_start'),
         {'schema': 'games',
          'comment': "Narratives named over one week's sampled reviews, "
-                    'press, developer posts and trailer comments per '
-                    'title. Names are model-authored; counts, shares '
-                    'and status are arithmetic. Never scored.'},
+                    'press, developer posts, trailer comments, Reddit and '
+                    'Bluesky posts and news headlines per title. Names and '
+                    'lean are model-authored; counts, shares and status are '
+                    'arithmetic. Never scored.'},
     )
 
     titlenarrativeid = Column(BigIntPk, primary_key=True)
@@ -1539,7 +1540,8 @@ class TitleNarrative(Base):
                        comment='New items that week before sampling.')
     share = Column(Numeric, comment='item_count / sample_size (0-1).')
     source_mix = Column(JSON().with_variant(JSONB, 'postgresql'),
-                        comment='{review|press|news|youtube: items}.')
+                        comment='{review|press|news|youtube|reddit|'
+                                'bluesky|gdelt: items}.')
     positive = Column(
         Numeric, comment="Items positive by their source's own flag "
                          '(voted_up, press tone, comment sentiment).')
@@ -1555,6 +1557,10 @@ class TitleNarrative(Base):
     prior_share = Column(
         Numeric, comment="The continued narrative's share the week "
                          'before; NULL when new.')
+    lean = Column(
+        Text, comment="'positive' | 'negative' | 'mixed' as the "
+                      'weekly read judged the narrative; NULL for '
+                      'a week read before the stamp.')
     prompt_version = Column(Integer, nullable=False)
     model = Column(Text, comment='Classifier model id.')
     computed_at = Column(DateTime,

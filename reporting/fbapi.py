@@ -654,8 +654,10 @@ class FbApi(object):
         else:
             logging.error('Aborting as the Facebook API call resulted '
                           'in the following error: {}'.format(e))
-            if code:
-                logging.error('Api error subcode: {}'.format(code))
+            if msg:
+                logging.error(f'Facebook error: {msg}')
+            elif code:
+                logging.error(f'Facebook error code: {code}')
             sys.exit(0)
 
     @staticmethod

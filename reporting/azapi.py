@@ -44,15 +44,12 @@ class AzuApi(object):
         self.account_name = self.config[self.key_list[0]]
         self.container_name = self.config[self.key_list[1]]
         self.sas_token = self.config[self.key_list[2]]
-        self.config_list = [self.account_name, self.container_name,
-                            self.sas_token]
+        self.config_list = [(key, self.config[key]) for key in self.key_list]
 
     def check_config(self):
-        for item in self.config_list:
-            if item == '':
-                logging.warning('{} not in Azure config file.'
-                                'Aborting.'.format(item))
-                sys.exit(0)
+        if not utl.check_blank_config(self.config_list, self.config_file,
+                                      'Azure'):
+            sys.exit(0)
 
     def create_url(self, key):
         url = self.base_url.format(self.account_name, key, self.sas_token)
@@ -78,7 +75,8 @@ class AzuApi(object):
         headers = self.set_headers()
         data = buffer.getvalue()
         headers['Content-Length'] = str(len(data))
-        r = requests.put(url=url, headers=headers, data=data)
+        r = requests.put(url=url, headers=headers, data=data,
+                         timeout=utl.REQUEST_TIMEOUT)
         if r.status_code == 201:
             logging.info('File successfully uploaded to {}'.format(zip_file))
         else:

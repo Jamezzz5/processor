@@ -44,15 +44,15 @@ class S3(object):
         self.prefix = self.config['prefix']
         self.access_key = self.config['access_key']
         self.access_secret = self.config['access_secret']
-        self.config_list = [self.bucket, self.prefix, self.access_key,
-                            self.access_secret]
+        self.config_list = [('bucket', self.bucket), ('prefix', self.prefix),
+                            ('access_key', self.access_key),
+                            ('access_secret', self.access_secret)]
 
     def check_config(self):
-        for item in self.config_list:
-            if item == '':
-                msg = '{} not in config file. Aborting.'.format(item)
-                logging.warning(msg)
-                raise ValueError(msg)
+        if not utl.check_blank_config(self.config_list, self.config_file,
+                                      'S3'):
+            raise ValueError('S3 config {} has a blank value.'.format(
+                os.path.basename(self.config_file)))
 
     @staticmethod
     def get_data_default_check(sd, ed):

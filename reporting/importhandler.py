@@ -234,6 +234,7 @@ class ImportHandler(object):
     @staticmethod
     def set_start(sd, ed, max_date):
         if str(max_date) != 'nan':
+            max_date = float(max_date)
             date_diff = (ed - sd).days
             if date_diff >= max_date:
                 sd = ed - dt.timedelta(days=max_date)

@@ -74,7 +74,8 @@ class RcApi(object):
         return sd, ed
 
     def get_token(self):
-        r = requests.post(token_url, data=self.base_params)
+        r = requests.post(token_url, data=self.base_params,
+                          timeout=utl.REQUEST_TIMEOUT)
         token = r.json()
         return token
 
@@ -106,7 +107,8 @@ class RcApi(object):
             date = dt.datetime.strftime(date, '%Y-%m-%d')
             logging.info('Getting RC data for {}'.format(date))
             params = {'date_from': date, 'date_to': date}
-            r = requests.get(boosts_url, params=params, headers=self.headers)
+            r = requests.get(boosts_url, params=params, headers=self.headers,
+                             timeout=utl.REQUEST_TIMEOUT)
             tdf = pd.DataFrame(r.json()['data'])
             tdf = tdf[tdf['impressions'] != '0']
             tdf['Date'] = date

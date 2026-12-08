@@ -5,6 +5,7 @@ import json
 import logging
 import operator
 import calendar
+import itertools
 import requests
 from urllib.parse import urlencode
 from requests.auth import HTTPBasicAuth
@@ -14,6 +15,7 @@ import selenium.common.exceptions
 import reporting.utils as utl
 import selenium.common.exceptions as ex
 import reporting.vmcolumns as vmc
+from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 
 
@@ -89,10 +91,21 @@ class RedApi(object):
         'CONVERSION_PAGE_VISIT_ECPA', 'CONVERSION_PAGE_VISIT_VIEWS',
         'CONVERSION_VIEW_CONTENT_CLICKS', 'CONVERSION_VIEW_CONTENT_ECPA',
         'CONVERSION_VIEW_CONTENT_VIEWS']
-    action_sources = ['WEBSITE', 'APP', 'PHYSICAL_STORE', 'OTHER']
+    source_suffixes = {'WEBSITE': '', 'APP': '_app',
+                       'PHYSICAL_STORE': '_offline', 'OTHER': '_other'}
+    action_sources = list(source_suffixes)
+    value_fields = ['CONVERSION_PURCHASE_TOTAL_VALUE',
+                    'CONVERSION_SIGNUP_TOTAL_VALUE']
     conversion_fields = [
         'CONVERSION_PURCHASE_CLICKS', 'CONVERSION_PURCHASE_VIEWS',
-        'CONVERSION_SIGN_UP_CLICKS', 'CONVERSION_SIGN_UP_VIEWS']
+        'CONVERSION_SIGN_UP_CLICKS', 'CONVERSION_SIGN_UP_VIEWS'
+    ] + value_fields
+    custom_event_slots = 20
+    custom_event_field = 'CONVERSION_CUSTOM_EVENT_{}_{}'
+    custom_event_col = 'conversion_custom_{}_{}'
+    value_metric = 'TOTAL_VALUE'
+    custom_event_metrics = ['CLICKS', 'VIEWS', value_metric]
+    value_divisor = 100
     reach_metrics = {'reach': 'Reach', 'frequency': 'Frequency'}
     reach_reports = [
         {'breakdown': 'CAMPAIGN_ID', 'id_col': 'campaign_id',
@@ -306,7 +319,7 @@ class RedApi(object):
                 for xpath in xpaths:
                     self.sw.click_on_xpath(xpath)
                 email_xpath = """//*[@id="react-select-9-input"]"""
-                elem = self.browser.find_element_by_xpath(email_xpath)
+                elem = self.browser.find_element(By.XPATH, email_xpath)
                 elem.send_keys(new_email)
                 next_xpath = ('/html/body/div[5]/div/div/div/div/'
                               'span[2]/button[2]/div')
@@ -355,13 +368,13 @@ class RedApi(object):
                     self.browser.switch_to.window(
                         self.browser.window_handles[-1])
         try:
-            self.sw.browser.switch_to_alert().accept()
+            self.sw.browser.switch_to.alert.accept()
         except selenium.common.exceptions.NoAlertPresentException as e:
             logging.info('No alert: {}'.format(e))
         user_pass = [(self.username, '//*[@id="login-username"]'),
                      (self.password, '//*[@id="login-password"]')]
         for item in user_pass:
-            elem = self.browser.find_element_by_xpath(item[1])
+            elem = self.browser.find_element(By.XPATH, item[1])
             elem.send_keys(item[0])
             self.sw.random_delay(0.3, 1)
             if item[0] == self.password:
@@ -384,7 +397,7 @@ class RedApi(object):
             return False
         error_xpath = '/html/body/div/div/div[2]/div/form/fieldset[2]/div'
         try:
-            self.browser.find_element_by_xpath(error_xpath)
+            self.browser.find_element(By.XPATH, error_xpath)
             logging.warning('Incorrect password, returning empty df.')
             return False
         except:
@@ -415,7 +428,7 @@ class RedApi(object):
 
     def get_cal_month(self, lr=1):
         cal_class = 'DayPicker-Caption'
-        month = self.browser.find_elements_by_class_name(cal_class)
+        month = self.browser.find_elements(By.CLASS_NAME, cal_class)
         month = month[lr - 1].text
         month = dt.datetime.strptime(month, '%B %Y')
         if lr == 2:
@@ -432,7 +445,8 @@ class RedApi(object):
         return comp
 
     def change_month(self, date, lr, month):
-        cal_el = self.browser.find_elements_by_class_name("DayPicker-NavButton")
+        cal_el = self.browser.find_elements(
+            By.CLASS_NAME, "DayPicker-NavButton")
         cal_el = cal_el[lr - 1]
         month_diff = abs((((month.year - date.year) * 12) +
                           month.month - date.month))
@@ -471,8 +485,8 @@ class RedApi(object):
         self.open_calendar(base_xpath)
         self.set_date(sd)
         self.set_date(ed)
-        elem = self.browser.find_elements_by_xpath(
-            "//*[contains(text(), 'Update')]")
+        elem = self.browser.find_elements(
+            By.XPATH, "//*[contains(text(), 'Update')]")
         if len(elem) > 1:
             elem = elem[1]
         else:
@@ -486,7 +500,7 @@ class RedApi(object):
 
     def click_grouped_metrics(self):
         xpath = '//span[contains(normalize-space(), "All metrics")]'
-        elems = self.sw.browser.find_elements_by_xpath(xpath)
+        elems = self.sw.browser.find_elements(By.XPATH, xpath)
         for elem in elems[1:]:
             elem.click()
 
@@ -517,7 +531,7 @@ class RedApi(object):
     def get_base_xpath(self):
         base_app_xpath = '//*[@id="app"]/div/div[1]/div[2]/div'
         try:
-            self.browser.find_element_by_xpath(base_app_xpath)
+            self.browser.find_element(By.XPATH, base_app_xpath)
         except ex.NoSuchElementException:
             base_app_xpath = base_app_xpath[:-3]
         base_app_xpath += '/'
@@ -533,7 +547,7 @@ class RedApi(object):
 
     def change_account(self):
         drop_class = 'automation-account-name'
-        elem = self.browser.find_elements_by_class_name(drop_class)
+        elem = self.browser.find_elements(By.CLASS_NAME, drop_class)
         elem[0].click()
         account_xpath = '//a[text()="{}"]'.format(self.account)
         self.sw.click_on_xpath(account_xpath)
@@ -572,7 +586,8 @@ class RedApi(object):
             'refresh_token': self.refresh_token
         }
         auth = HTTPBasicAuth(self.client_id, self.client_secret)
-        r = requests.post(url, headers=headers, data=data, auth=auth)
+        r = requests.post(url, headers=headers, data=data, auth=auth,
+                          timeout=utl.REQUEST_TIMEOUT)
         self.access_token = r.json()['access_token']
         self.headers = {'Accept': 'application/json',
                         'Authorization': 'Bearer {}'.format(self.access_token)}
@@ -678,7 +693,8 @@ class RedApi(object):
         url = self.business_url
         errors = 0
         for x in range(100):
-            r = requests.get(url, headers=self.headers)
+            r = requests.get(url, headers=self.headers,
+                             timeout=utl.REQUEST_TIMEOUT)
             if r.status_code == 200:
                 if 'data' in r.json():
                     new_business_ids = [x['id'] for x in r.json()['data']]
@@ -706,7 +722,8 @@ class RedApi(object):
         url = '{}businesses/{}/ad_accounts'.format(
             self.base_api_url, business_id)
         for x in range(20):
-            r = requests.get(url, headers=self.headers)
+            r = requests.get(url, headers=self.headers,
+                             timeout=utl.REQUEST_TIMEOUT)
             try:
                 resp = r.json()
             except json.decoder.JSONDecodeError as e:
@@ -781,21 +798,124 @@ class RedApi(object):
             data['conversion_metrics'] = conversion_metrics
         return {'data': data}
 
-    def daily_body(self, sd, ed):
+    def daily_body(self, sd, ed, events=None):
         """
         The daily ad report: every delivery, video and conversion field,
-        one row per ad per day.
+        one row per ad per day.  A field asked for on its own only counts
+        website conversions, so the account's custom events are also asked
+        for by action source, as purchases and sign ups are.
 
         :param sd: Start date to pull from
         :param ed: End date to pull to
+        :param events: The account's custom event names by slot
         :return: The request body
         """
         fields = self.daily_fields + list(self.custom_events_dict())
+        conversion_fields = self.conversion_fields + [
+            self.custom_event_field.format(slot, metric)
+            for slot, metric in itertools.product(
+                events or {}, self.custom_event_metrics)]
         conversion_metrics = [
             {'conversion_field': x, 'action_sources': self.action_sources}
-            for x in self.conversion_fields]
+            for x in conversion_fields]
         return self.report_body(sd, ed, self.daily_breakdowns, fields,
                                 conversion_metrics)
+
+    def request_data(self, url):
+        """
+        One get for a lookup the pull can go on without, so a failure is
+        logged rather than retried or raised.
+
+        :param url: The url to get
+        :return: The response's data, None when Reddit sent none
+        """
+        try:
+            resp = requests.get(url, headers=self.headers).json()
+        except (requests.exceptions.RequestException, ValueError) as e:
+            logging.warning('No answer from {}: {}'.format(url, e))
+            return None
+        if not isinstance(resp, dict) or 'data' not in resp:
+            logging.warning('Data not in response: {}'.format(resp))
+            return None
+        return resp['data']
+
+    def get_custom_events(self, account_id):
+        """
+        Names the account's custom event slots.  A report only numbers
+        them, CONVERSION_CUSTOM_EVENT_1 and up, and the number is the
+        event's place in the pixel's list of custom events, so it moves
+        when an event is added.  An account with no pixel or several has
+        no one list to number from and gets no names.
+
+        :param account_id: Account ID to pull as a str
+        :return: Dict of slot number to custom event name
+        """
+        url = '{}ad_accounts/{}/pixels'.format(self.base_api_url, account_id)
+        pixels = self.request_data(url) or []
+        if len(pixels) != 1:
+            logging.warning('Custom events not named, account {} has {} '
+                            'pixels.'.format(account_id, len(pixels)))
+            return {}
+        url = '{}pixels/{}/last_fired_at'.format(
+            self.base_api_url, pixels[0]['id'])
+        fired = self.request_data(url) or {}
+        names = [x.get('name') for x in fired.get('custom_events') or []]
+        names = names[:self.custom_event_slots]
+        return {i + 1: x for i, x in enumerate(names) if x}
+
+    def custom_event_cols(self, events, metrics=None):
+        """
+        Pairs each column a custom event slot comes back in with the
+        column it is written as, named for the event so it holds the same
+        event when the slots move.
+
+        :param events: The account's custom event names by slot
+        :param metrics: The metrics to pair, every one pulled by default
+        :return: Dict of the report's column to the named column
+        """
+        cols = {}
+        for (slot, name), metric, suffix in itertools.product(
+                events.items(), metrics or self.custom_event_metrics,
+                self.source_suffixes.values()):
+            tail = '{}{}'.format(metric.lower(), suffix)
+            old_col = self.custom_event_field.format(slot, tail).lower()
+            cols[old_col] = self.custom_event_col.format(name, tail)
+        return cols
+
+    def name_custom_events(self, df, events):
+        """
+        Adds the named custom event columns, their values in currency.
+        The numbered website columns stay as they were for the vendor
+        matrices that already read them; the numbered columns for the
+        other action sources are new with the names, so they are dropped.
+
+        :param df: The report rows
+        :param events: The account's custom event names by slot
+        :return: The rows with a column per event, metric and source
+        """
+        cols = {k: v for k, v in self.custom_event_cols(events).items()
+                if k in df.columns and v not in df.columns}
+        named = df[list(cols)].rename(columns=cols)
+        value_cols = self.custom_event_cols(events, [self.value_metric])
+        value_cols = [x for x in value_cols.values() if x in named.columns]
+        named[value_cols] = named[value_cols] / self.value_divisor
+        legacy_cols = [x.lower() for x in self.custom_events_dict()]
+        df = df.drop(columns=[x for x in cols if x not in legacy_cols])
+        return pd.concat([df, named], axis=1)
+
+    def values_to_currency(self, df):
+        """
+        Reddit reports a conversion's total value in hundredths of the
+        account's currency.  The numbered custom event columns are left
+        as Reddit sent them.
+
+        :param df: The report rows
+        :return: The rows with purchase and sign up value in currency
+        """
+        prefixes = tuple(x.lower() for x in self.value_fields)
+        value_cols = [x for x in df.columns if x.startswith(prefixes)]
+        df[value_cols] = df[value_cols] / self.value_divisor
+        return df
 
     def get_report(self, account_id, sd, ed, body=None):
         """
@@ -820,7 +940,7 @@ class RedApi(object):
                 account_id, sd, ed, self.time_zone_id, attempt + 1)
             logging.info(msg)
             r = requests.post(next_url, headers=self.headers, json=body,
-                              params=params)
+                              params=params, timeout=utl.REQUEST_TIMEOUT)
             try:
                 response = r.json()
             except requests.exceptions.JSONDecodeError as e:
@@ -860,7 +980,8 @@ class RedApi(object):
             name = ''
             ad_data = {}
             for x in range(20):
-                r = requests.get(url, headers=self.headers)
+                r = requests.get(url, headers=self.headers,
+                                 timeout=utl.REQUEST_TIMEOUT)
                 try:
                     resp_json = r.json()
                 except json.decoder.JSONDecodeError as e:
@@ -905,11 +1026,12 @@ class RedApi(object):
             df = self.get_object_names_from_df(df, col=col, new_col=new_col)
         return df
 
-    def report_to_df(self, response_list):
+    def report_to_df(self, response_list, events=None):
         """
         Creates a dataframe from a list of dicts.
 
         :param response_list: List of dicts with ad_id date and metrics
+        :param events: The account's custom event names by slot
         :return: The dataframe with all requested data
         """
         logging.info('Attempting to create df of {} rows'.format(
@@ -919,6 +1041,8 @@ class RedApi(object):
             df = pd.DataFrame(columns=list(self.cols.keys()))
         if self.spend_col in df.columns:
             df[self.spend_col] = df[self.spend_col] / 1_000_000
+        df = self.values_to_currency(df)
+        df = self.name_custom_events(df, events or {})
         df = self.add_names_to_df(df)
         df = self.rename_columns(df)
         return df
@@ -957,8 +1081,10 @@ class RedApi(object):
         account_id = self.get_account_id()
         if not account_id:
             return df
-        r = self.get_report(account_id, sd, ed)
-        df = self.report_to_df(r)
+        events = self.get_custom_events(account_id)
+        body = self.daily_body(sd, ed, events)
+        r = self.get_report(account_id, sd, ed, body)
+        df = self.report_to_df(r, events)
         if utl.pull_reach(fields):
             df = pd.concat([df, self.request_reach(account_id, sd, ed)],
                            ignore_index=True)
@@ -1114,7 +1240,7 @@ class RedApi(object):
             'VIEWS'
         ]
         custom_conversions = {}
-        for i in range(1, 21):
+        for i in range(1, RedApi.custom_event_slots + 1):
             for item in items:
                 conversion = 'CONVERSION_CUSTOM_EVENT_{}_{}'.format(i,item)
                 custom_conversions[conversion] = conversion

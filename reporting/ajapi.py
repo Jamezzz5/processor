@@ -113,7 +113,8 @@ class AjApi(object):
         logging.info('Getting data from {} to {}'.format(sd, ed))
         full_url, params = self.create_url(sd, ed, fields)
         headers = {'Authorization': 'Bearer {}'.format(self.api_token)}
-        self.r = requests.get(full_url, headers=headers, params=params)
+        self.r = requests.get(full_url, headers=headers, params=params,
+                              timeout=utl.REQUEST_TIMEOUT)
         if self.r.status_code == 200:
             tdf = self.data_to_df(self.r)
             self.df = pd.concat([self.df, tdf])

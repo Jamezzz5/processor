@@ -611,7 +611,8 @@ class TwApi(object):
         data_dl_url = (f'https://ads-api.x.com/12/accounts/{self.account_id}'
                        f'/ad-export/api/v1/exports/{d['id']}/download')
         try:
-            r = requests.get(data_dl_url, auth=self.client.auth)
+            r = requests.get(data_dl_url, auth=self.client.auth,
+                             timeout=utl.REQUEST_TIMEOUT)
         except requests.exceptions.SSLError as e:
             logging.warning('SSL error with job: {} Retrying.'
                             'Error: {}'.format(d['id'], e))
@@ -767,11 +768,11 @@ class TwApi(object):
             login_xpath = '//button[normalize-space(.)="Log in"]'
             sw.wait_for_elem_load(user_xpath, selector=By.XPATH)
             sw.click_on_xpath(user_xpath)
-            elem = browser.find_element_by_xpath(user_xpath)
+            elem = browser.find_element(By.XPATH, user_xpath)
             elem.send_keys(username)
             sw.click_on_xpath(next_button_xpath)
             sw.click_on_xpath(password_xpath)
-            elem = browser.find_element_by_xpath(password_xpath)
+            elem = browser.find_element(By.XPATH, password_xpath)
             elem.send_keys(password)
             sw.click_on_xpath(login_xpath)
             url = "https://api.twitter.com/oauth/request_token"
@@ -790,7 +791,8 @@ class TwApi(object):
                 'oauth_consumer_key={}&oauth_token={}'
                 '&oauth_verifier={}'.format(
                     self.consumer_key, token, oauth_verifier))
-            token_request = requests.get(access_token_url)
+            token_request = requests.get(access_token_url,
+                                         timeout=utl.REQUEST_TIMEOUT)
             strings = token_request.text.split('&')
             new_token = strings[0].split('=')[1]
             new_secret = strings[1].split('=')[1]

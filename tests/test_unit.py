@@ -1,5 +1,6 @@
 import io
 import os
+import base64
 import re
 import sys
 import json
@@ -24,6 +25,7 @@ import urllib3.exceptions as url_ex
 from PIL import Image, ImageDraw
 import selenium.common.exceptions as ex
 from selenium.webdriver.common.by import By
+from selenium.webdriver.remote.client_config import ClientConfig
 from selenium.webdriver.remote.command import Command
 from selenium.webdriver.remote.remote_connection import RemoteConnection
 from processor.main import main
@@ -477,6 +479,20 @@ def _bare_wrapper(**attrs):
     return sw
 
 
+class _ShotCapture(object):
+    """``execute_cdp_cmd`` stand-in handing out ``frames`` in turn, the
+    last again once they run out, and keeping each clip asked for."""
+
+    def __init__(self, frames):
+        self.frames = frames
+        self.clips = []
+
+    def __call__(self, name, args):
+        self.clips.append(args['clip'])
+        data = self.frames[min(len(self.clips), len(self.frames)) - 1]
+        return {'data': base64.b64encode(data).decode()}
+
+
 class _FakeProcess(object):
     """Xvfb stand-in printing a display number and recording stops."""
 
@@ -720,6 +736,46 @@ class _FakeS3(object):
 
 
 class TestUtils:
+    def test_string_to_date_survives_a_number_shaped_like_a_date(self):
+        """A metric in the date column is not a date, and not a crash."""
+        assert utl.string_to_date('2894.125') is pd.NaT
+        assert utl.string_to_date('11.23.26') == dt.datetime(2026, 11, 23)
+
+    def test_utc_now_is_naive_utc(self):
+        now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+        assert abs(utl.utc_now() - now) < dt.timedelta(seconds=5)
+
+    @pytest.mark.filterwarnings('error::FutureWarning')
+    @pytest.mark.parametrize('helper, values, args, want', [
+        (utl.fill_na, [1, None], (0,), [1, 0]),
+        (utl.fill_forward, [1.5, None], (), [1.5, 1.5]),
+        (utl.replace_listed, ['nan', 2], (['nan'], 0), [0, 2])])
+    def test_fills_keep_pandas_2_dtypes(self, helper, values, args, want):
+        """An object column that fills to all numbers comes back
+        numeric, as pandas 2 left it, with no deprecation warning."""
+        filled = helper(pd.Series(values, dtype=object), *args)
+        assert filled.tolist() == want
+        assert filled.dtype == np.array(want).dtype
+
+    @pytest.mark.filterwarnings('error::FutureWarning')
+    def test_concat_rows_keeps_pandas_2_dtypes(self):
+        """An all-NA frame does not decide a column's dtype."""
+        blank = pd.DataFrame({'day': [np.nan], 'n': [1]})
+        dated = pd.DataFrame({'day': pd.to_datetime(['2026-01-02'])})
+        rows = utl.concat_rows([blank, dated], join='inner')
+        assert rows.columns.tolist() == ['day']
+        assert rows['day'].dtype == 'datetime64[ns]'
+
+    @pytest.mark.filterwarnings('error::FutureWarning')
+    def test_set_cell_widens_only_for_a_non_number(self):
+        df = pd.DataFrame({'a': [1.0, 2.0]})
+        for value in (3, np.nan, None, pd.NA):
+            utl.set_cell(df, 1, 'a', value)
+            assert df['a'].dtype == np.float64, value
+        utl.set_cell(df, 0, 'a', 'Q3')
+        assert df['a'].dtype == object
+        assert df['a'].tolist()[0] == 'Q3'
+
     def test_dir_check(self):
         directory_name = 'test'
         utl.dir_check(directory_name)
@@ -1653,66 +1709,71 @@ class TestUtils:
         for col in [str_col, float_col, date_col, int_col]:
             assert pd.testing.assert_series_equal(df[col], ndf[col]) is None
 
-    def test_selenium_wrapper(self):
+    def test_selenium_wrapper(self, tmp_path):
+        test_url = _write_page(tmp_path, 'article.html', ARTICLE_PAGE)
         sw = utl.SeleniumWrapper()
-        test_url = 'https://example.com/'
-        sw.go_to_url(test_url, sleep=1)
-        assert test_url in sw.browser.current_url
-        assert sw.headless is True
-        sw.quit()
+        try:
+            assert sw.go_to_url(test_url, sleep=0)
+            assert sw.browser.current_url == test_url
+            assert sw.browser.title == 'Tab title | Example'
+            assert sw.headless is True
+        finally:
+            sw.quit()
 
-    @requires_local_browser
-    def test_screenshot(self):
-        sw = utl.SeleniumWrapper(headless=False)
-        test_url = 'https://example.com/'
-        file_name = 'test.png'
-        sw.take_screenshot(test_url, file_name=file_name)
-        assert os.path.isfile(file_name)
-        os.remove(file_name)
-        sw.quit()
+    def test_screenshot(self, tmp_path):
+        test_url = _write_page(tmp_path, 'article.html', ARTICLE_PAGE)
+        image = tmp_path / 'article.png'
+        sw = utl.SeleniumWrapper()
+        try:
+            sw.take_screenshot(test_url, file_name=image, sleep=0)
+            assert sw.browser.title == 'Tab title | Example'
+            with Image.open(image) as capture:
+                assert capture.format == 'PNG'
+                capture.verify()
+        finally:
+            sw.quit()
 
     def test_command_timeout(self):
-        """Driver commands must be capped on the client side.
-
-        Selenium builds its connection pool with no timeout, so a
-        driver that stops answering blocks the caller forever instead
-        of raising. The pool is built when the driver is constructed,
-        so the cap only takes if it is set before that. A command that
-        times out is not re-sent.
+        """Driver commands are capped on the client side, below
+        ``wd.Chrome``'s own 120 seconds, and a timed-out one is not re-sent.
         """
         sw = utl.SeleniumWrapper()
-        pool_kw = sw.browser.command_executor._conn.connection_pool_kw
+        executor = sw.browser.command_executor
+        pool_kw = executor._conn.connection_pool_kw
         try:
-            assert pool_kw['timeout'] == sw.command_timeout
+            assert executor.client_config.timeout == sw.command_timeout
             assert pool_kw['retries'] is sw.command_retries
         finally:
             sw.quit()
 
-    def test_a_timed_out_command_is_sent_once(self, monkeypatch):
+    def test_a_timed_out_command_is_sent_once(self):
         """A driver that stops answering costs one command timeout per
         command, never four.
 
         urllib3 re-sends a GET or DELETE after a read timeout, so a hung
         driver held ``quit`` for four timeouts.
         """
-        monkeypatch.setattr(RemoteConnection, '_timeout', 0.2)
         with _SilentDriver() as driver:
-            executor = RemoteConnection(driver.url, keep_alive=True,
-                                        ignore_proxy=True)
+            executor = RemoteConnection(
+                ignore_proxy=True, client_config=ClientConfig(
+                    driver.url, keep_alive=True, timeout=0.2))
             _bare_wrapper().send_commands_once(
                 types.SimpleNamespace(command_executor=executor))
             with pytest.raises(url_ex.ReadTimeoutError):
                 executor.execute(Command.QUIT, {'sessionId': 'x'})
         assert len(driver.held) == 1
 
-    def test_go_to_url_restarts_dead_session(self, monkeypatch):
+    def test_go_to_url_restarts_dead_session(self, tmp_path, monkeypatch):
         """A hung driver is replaced, not retried into another hang."""
+        url = _write_page(tmp_path, 'article.html', ARTICLE_PAGE)
         sw = utl.SeleniumWrapper()
         first_browser = sw.browser
         monkeypatch.setattr(sw.browser, 'get', _raise_read_timeout)
         try:
-            assert sw.go_to_url('https://example.com/', sleep=1)
+            assert sw.go_to_url(url, sleep=0)
             assert sw.browser is not first_browser
+            assert sw.browser.current_url == url
+            assert sw.browser.title == 'Tab title | Example'
         finally:
             sw.quit()
 
@@ -1751,8 +1812,9 @@ class TestUtils:
             time.sleep(0.5)
             assert other.poll() is None
         finally:
-            child.kill()
-            other.kill()
+            for process in (child, other):
+                process.kill()
+                process.wait(timeout=10)
         assert not profile.exists() and sw.browser_profile == ''
         assert sw.reap_browser() == 0
 
@@ -2377,6 +2439,42 @@ class TestUtils:
             state, self._png((244, 244, 244))) == (
             'blank', 'single-colour page')
 
+    def test_dark_frame_reads_an_unstarted_video_only(self):
+        """A black frame with only a rating badge is an unstarted video;
+        a light placeholder, a drawn creative and bad bytes are not."""
+        dark = utl.SeleniumWrapper.is_dark_frame
+        assert dark(self._png((0, 0, 0)))
+        assert dark(self._png((0, 0, 0), size=(320, 180),
+                              mark=(300, 160, 314, 176)))
+        assert not dark(self._png((238, 238, 238)))
+        assert not dark(self._png((0, 0, 0), mark=(0, 0, 63, 20)))
+        assert not dark(b'not a png')
+
+    def test_a_dark_slot_is_shot_again_after_the_video_settles(
+            self, tmp_path, monkeypatch):
+        """The second shot replaces a dark first one; a painted first
+        shot is kept without waiting."""
+        frames = [self._png((0, 0, 0)), self._png((200, 30, 30))]
+        capture = _ShotCapture(frames)
+        waits = []
+        wrapper = _bare_wrapper(
+            slot_settle=0, video_settle=7,
+            browser=types.SimpleNamespace(
+                execute_script=lambda script, elem: {
+                    'x': 0, 'y': 0, 'width': 64, 'height': 48},
+                execute_cdp_cmd=capture))
+        path = str(tmp_path / 'slot.png')
+        monkeypatch.setattr(utl.time, 'sleep', waits.append)
+        assert wrapper.shoot_elem(None, path) == path
+        assert len(capture.clips) == 2 and waits == [0, 7]
+        with open(path, 'rb') as f:
+            assert not utl.SeleniumWrapper.is_dark_frame(f.read())
+        frames[0] = self._png((200, 30, 30))
+        capture.clips.clear()
+        waits.clear()
+        wrapper.shoot_elem(None, path)
+        assert len(capture.clips) == 1 and waits == [0]
+
     def test_vendor_of_names_the_serving_network(self):
         """The creative's hosts outrank the frame's."""
         vendor = utl.SeleniumWrapper.vendor_of
@@ -2825,7 +2923,8 @@ class TestUtils:
         chrome = Mock(return_value=types.SimpleNamespace(
             window_handles=['w0'], close=Mock(), quit=Mock(),
             capabilities={}, command_executor=RemoteConnection(
-                'http://127.0.0.1:9', keep_alive=True, ignore_proxy=True)))
+                ignore_proxy=True, client_config=ClientConfig(
+                    'http://127.0.0.1:9', keep_alive=True))))
         monkeypatch.setattr(utl.VirtualDisplay, 'available',
                             Mock(return_value=True))
         monkeypatch.setattr(utl.VirtualDisplay, 'start',
@@ -2843,6 +2942,25 @@ class TestUtils:
         assert os.environ.get('DISPLAY') == before
         sw.quit()
         assert stops.call_count == 1 and sw.display is None
+
+    def test_selenium_manager_sends_no_usage_stats(self, monkeypatch):
+        """The wrapper turns Selenium Manager's usage stats off, and
+        leaves an explicit setting alone."""
+        chrome = Mock(return_value=types.SimpleNamespace(
+            window_handles=['w0'], close=Mock(), quit=Mock(),
+            capabilities={}, command_executor=RemoteConnection(
+                ignore_proxy=True, client_config=ClientConfig(
+                    'http://127.0.0.1:9', keep_alive=True))))
+        monkeypatch.setattr(utl.wd, 'Chrome', chrome)
+        monkeypatch.setattr(utl.SeleniumWrapper, 'configure_browser',
+                            Mock())
+        monkeypatch.setenv('SE_AVOID_STATS', '')
+        monkeypatch.delenv('SE_AVOID_STATS')
+        utl.SeleniumWrapper().quit()
+        assert os.environ['SE_AVOID_STATS'] == 'true'
+        monkeypatch.setenv('SE_AVOID_STATS', 'false')
+        utl.SeleniumWrapper().quit()
+        assert os.environ['SE_AVOID_STATS'] == 'false'
 
     def test_chrome_service_waits_on_the_driver_not_its_port(
             self, monkeypatch):
@@ -4094,10 +4212,13 @@ class TestAccountListing:
         rows = [{'id': 't2_other', 'name': 'other',
                  'time_zone_id': 'America/New_York'},
                 {'id': 't2_a', 'name': 'liquid', 'time_zone_id': 'UTC'}]
-        monkeypatch.setattr(redapi.requests, 'get',
-                            lambda url, headers=None: self.response(
-                                {'data': rows}))
+        timeouts = []
+        monkeypatch.setattr(
+            redapi.requests, 'get',
+            lambda url, headers=None, timeout=None: (
+                timeouts.append(timeout) or self.response({'data': rows})))
         assert api.request_ad_accounts('b1') == rows
+        assert timeouts == [redapi.utl.REQUEST_TIMEOUT]
         assert api.get_ad_accounts_by_business(['b1']) == 't2_a'
         assert api.time_zone_id == 'UTC'
         api.username = 'T2_A'
@@ -5275,12 +5396,11 @@ class TestAnalyze:
         assert rdf[0][place_analyze.suggested_col] == other_col
         raw_file_name = 'rawfile_test.csv'
         if not os.path.exists(raw_file_name):
-            return True
+            return
         df = pd.read_csv(raw_file_name)
         rdf = place_analyze.find_placement_col_in_df(
             df, result_df=[])
         assert rdf
-        return True
 
     @staticmethod
     def get_output_as_df(with_plan=False, new_place=''):
@@ -8516,6 +8636,40 @@ class TestPlatformReach:
         handler.output_source(new, params, step, [whole, daily])
         assert whole not in pd.read_csv(path)
 
+    def test_api_call_trims_a_string_apimerge_start(self, monkeypatch):
+        """The card's merge window comes from the vendor matrix as a
+        string; the trimmed start still reaches the pull and reach."""
+        api = _ReachApi()
+        start, end = dt.datetime(2026, 1, 1), dt.datetime(2026, 1, 30)
+        params = {vmc.apifile: 'x.json', vmc.startdate: start,
+                  vmc.enddate: end, vmc.apifields: ['Campaign'],
+                  vmc.apimerge: '7'}
+        matrix = types.SimpleNamespace(vendor_set=lambda vk: dict(params))
+        handler = ih.ImportHandler('all', matrix)
+        monkeypatch.setattr(
+            handler, 'output_source',
+            lambda df, p, step, reach_cols=None, kept_rows=None: None)
+        handler.api_call('API_Reach', api)
+        trimmed = end - dt.timedelta(days=7)
+        assert api.calls == [
+            ('data', trimmed, end, ['Campaign', utl.no_reach_field]),
+            ('reach', start, end, ['Campaign'])]
+
+    def test_merge_accepts_a_string_apimerge(self, tmp_path):
+        """The vendor matrix reads its merge window as a string, so the
+        merge's cutoff still drops only the old rows past it."""
+        old = pd.DataFrame({'Date': ['2026-01-10', '2026-01-20'],
+                            'Impressions': [1, 2]})
+        path = tmp_path / 'raw.csv'
+        old.to_csv(path, index=False)
+        new = pd.DataFrame({'Date': ['2026-01-29', '2026-01-30'],
+                            'Impressions': [5, 6]})
+        handler = ih.ImportHandler('all', None)
+        merged = handler.merge_df(
+            new, str(path), ['Date'], dt.datetime(2026, 1, 23),
+            dt.datetime(2026, 1, 30), 0, 0, '7')
+        assert merged['Impressions'].dropna().tolist() == [1, 2, 5, 6]
+
 
 class TestDictRelational:
     """A relation is a left join on its key, so a blank or repeated key
@@ -8704,11 +8858,188 @@ def test_a_short_bold_header_never_breaks_mid_word():
     header = ['Activation', 'Where']
     rows = [['Rooftop sign over the arena ' * 4, 'US'],
             ['Tram livery in two depots ' * 4, 'AU']]
-    widths = gsapi._table_widths(header, rows, 4000000, 12, 10)
+    widths = gsapi._table_fit(header, rows, 4000000, ((12, 10),)).widths
     bold = gsapi._longest_word_emu(['Where'], 12, gsapi.HEAD_GLYPH_RATIO)
     assert widths[1] >= int(bold)
     assert widths[1] > gsapi._longest_word_emu(['Where'], 12)
     assert sum(widths) == 4000000
+
+
+COPY_HEADER = ['Copy', 'Channel', 'Headline', 'Body', 'Description', 'CTA',
+               'Impressions', 'Clicks', 'CTR', 'Spend']
+COPY_CHANNELS = ['Facebook', 'Instagram', 'TikTok', 'YouTube', 'Reddit',
+                 'Snapchat', 'Pinterest']
+COPY_TOKEN = 'HH6_Launch_Trailer_30s_Cutdown'
+
+
+def _copy_rows(copy='Launch'):
+    """Seven copy-table rows, the longest call to action only in the
+    later ones."""
+    return [[copy, channel, 'Harbor Heist VI arrives on console',
+             'The award-winning heist saga is out now. Rally your crew '
+             'and crack the vault before the tide turns.',
+             'Out now on every console',
+             'Shop Now' if index < 4 else 'Preorder Now', '1,204,381',
+             '18,442', '1.53%', '$12,480.22']
+            for index, channel in enumerate(COPY_CHANNELS)]
+
+
+def _word_emu(cells, font_pt, glyph=gsapi.GLYPH_WIDTH_RATIO):
+    return int(gsapi._longest_word_emu(cells, font_pt, glyph))
+
+
+def _drawn_tables(api):
+    """``{table id: ((head pt, body pt), widths, row heights)}``."""
+    tables = {}
+    for style in _sent(api, 'updateTextStyle'):
+        if 'cellLocation' in style:
+            sizes, _, _ = tables.setdefault(style['objectId'],
+                                            ({}, [], []))
+            sizes[style['cellLocation']['rowIndex'] > 0] = style['style'][
+                'fontSize']['magnitude']
+    for column in _sent(api, 'updateTableColumnProperties'):
+        tables[column['objectId']][1].append(
+            column['tableColumnProperties']['columnWidth']['magnitude'])
+    for row in _sent(api, 'updateTableRowProperties'):
+        tables[row['objectId']][2].append(
+            row['tableRowProperties']['minRowHeight']['magnitude'])
+    return {table: ((sizes[False], sizes[True]), widths, heights)
+            for table, (sizes, widths, heights) in tables.items()}
+
+
+class TestGsApiWideTable:
+    """A table too wide for its words sets a step smaller."""
+
+    KIT = gsapi.GsApi
+    WIDTH = KIT.story_chart_box(False, False)[2]
+    WIDE_PT = (KIT.TABLE_WIDE_HEAD_PT, KIT.TABLE_WIDE_BODY_PT)
+
+    def test_a_wide_table_steps_down_to_columns_that_hold_its_words(self):
+        rows = _copy_rows()
+        fit = self.KIT.table_fit(COPY_HEADER, rows, self.WIDTH)
+        assert fit.fits and fit[1:3] == self.WIDE_PT == (10, 9)
+        assert sum(fit.widths) == self.WIDTH
+        for index, (head, width) in enumerate(zip(COPY_HEADER, fit.widths)):
+            assert width >= _word_emu([head], 10, gsapi.HEAD_GLYPH_RATIO)
+            assert width >= _word_emu([row[index] for row in rows], 9)
+        assert fit.widths[3] == max(fit.widths), 'the prose takes the slack'
+
+    def test_words_that_cannot_fit_split_by_length_under_whole_headers(self):
+        rows = _copy_rows(COPY_TOKEN)
+        fit = self.KIT.table_fit(COPY_HEADER, rows, self.WIDTH)
+        assert not fit.fits and fit[1:3] == self.WIDE_PT
+        assert sum(fit.widths) == self.WIDTH
+        floors = [_word_emu([head], 10, gsapi.HEAD_GLYPH_RATIO)
+                  for head in COPY_HEADER]
+        assert all(width >= floor
+                   for width, floor in zip(fit.widths, floors))
+        assert min(fit.widths) >= gsapi.TABLE_COL_MIN_EMU
+        assert fit.widths[0] == max(fit.widths)
+        copy, body = fit.widths[0], fit.widths[3]
+        assert copy > floors[0] and body > floors[3]
+        assert copy / body == pytest.approx(
+            _word_emu([COPY_TOKEN], 9) / _word_emu(['award-winning'], 9),
+            rel=1e-3)
+
+    def test_a_wide_table_pages_onto_fewer_slides(self):
+        rows = _copy_rows()
+        equal = gsapi.TableFit([self.WIDTH / 10] * 10,
+                               self.KIT.TABLE_HEAD_PT,
+                               self.KIT.TABLE_BODY_PT, False)
+        before = self.KIT.table_row_groups(COPY_HEADER, rows, False,
+                                           fit=equal)
+        after = self.KIT.table_row_groups(COPY_HEADER, rows, False)
+        assert [len(group) for group in before] == [1] * 7
+        assert len(after) < len(before)
+        assert [row for group in after for row in group] == rows
+
+    def test_every_part_draws_the_type_and_columns_it_was_paged_on(self):
+        rows = _copy_rows()
+        api = _proof_api(template=False)
+        api.add_table_slide('p', 'rb1', 'Copy in flight', COPY_HEADER, rows)
+        fit = api.table_fit(COPY_HEADER, rows, self.WIDTH)
+        groups = api.table_row_groups(COPY_HEADER, rows, False)
+        tables = list(_drawn_tables(api).values())
+        assert len(tables) == len(groups) == len(
+            _sent(api, 'createSlide')) > 1
+        assert [table[:2] for table in tables] == [
+            (self.WIDE_PT, fit.widths)] * len(groups)
+        head_h, heights = gsapi._table_heights(COPY_HEADER, rows, fit.widths,
+                                               *self.WIDE_PT)
+        assert [height for table in tables
+                for height in table[2][1:]] == heights
+        assert all(table[2][0] == head_h for table in tables)
+        body_h = self.KIT.story_chart_box(False, False)[3]
+        assert gsapi._fit_rows(rows, heights, int(
+            (body_h - head_h) * self.KIT.TABLE_FILL_SHARE)) == groups
+
+    def test_a_short_wide_table_does_not_set_larger_than_its_words_fit(self):
+        api = _proof_api(template=False)
+        api.add_table_slide('p', 'rb1', 'Copy in flight', COPY_HEADER,
+                            _copy_rows()[:1])
+        (sizes, widths, _), = _drawn_tables(api).values()
+        assert sizes == self.WIDE_PT
+        assert widths == api.table_fit(COPY_HEADER, _copy_rows()[:1],
+                                       self.WIDTH).widths
+
+    def test_a_table_that_fits_sets_as_it_did(self):
+        header = ['Partner', 'Net Cost', 'CPM']
+        rows = [['YouTube', '$88,210.50', '$7.47'],
+                ['DV360', '$41,022.00', '$9.12'],
+                ['Reddit', '$12,400.00', '$7.61']]
+        widths = [2618509, 3740727, 1870364]
+        assert self.KIT.table_fit(header, rows, self.WIDTH) == (
+            widths, self.KIT.TABLE_HEAD_PT, self.KIT.TABLE_BODY_PT, True)
+        assert [len(group) for group in self.KIT.table_row_groups(
+            header, rows * 3, False)] == [8, 1]
+        for body, sizes in ((rows, (14, 13)), (rows * 2, (12, 11))):
+            api = _proof_api(template=False)
+            api.add_table_slide('p', 'rb1', 'Spend', header, body)
+            (drawn, columns, _), = _drawn_tables(api).values()
+            assert (drawn, columns) == (sizes, widths)
+
+
+DOC_HEADING = {'selected': 'true', 'format': 'HEADING_3',
+               'text_style': {'bold': True, 'size': 11},
+               'para_style': {'keep_with_next': True}}
+DOC_TABLE = {'cols': ['Partner', 'Spend'],
+             'data': [{'Partner': 'Meta', 'Spend': '$1,000'}]}
+
+
+def _doc_item_ranges(item):
+    """``{fields: (start, end)}`` of the styles on a lone Doc item."""
+    styles = [body for request in gsapi.GsApi().doc_body_requests([item])
+              for kind, body in request.items()
+              if kind in ('updateParagraphStyle', 'updateTextStyle')]
+    return {style['fields']: (style['range']['startIndex'],
+                              style['range']['endIndex'])
+            for style in styles if style['range']['startIndex'] == 1}
+
+
+class TestGsApiDocBody:
+    """An item's styles reach its last letter before a newline or table."""
+
+    @pytest.mark.parametrize('message, length', [
+        ('Topline table', 13), ('Partner Pacing 🎯', 17), ('A', 1)])
+    def test_a_heading_is_styled_to_its_last_letter(self, message, length):
+        whole = dict.fromkeys(
+            ('namedStyleType', 'keepWithNext', 'bold,fontSize'),
+            (1, 1 + length))
+        heading = dict(DOC_HEADING, message=message)
+        assert _doc_item_ranges(dict(heading, data=DOC_TABLE)) == whole
+        assert _doc_item_ranges(heading) == whole
+
+    def test_an_empty_line_styles_its_newline(self):
+        assert _doc_item_ranges({'selected': 'true', 'message': ''}) == {
+            'namedStyleType': (1, 2)}
+
+    def test_rich_ranges_start_where_the_styled_text_does(self):
+        rich = {'text': 'Mix by partner', 'bold_ranges': [(0, 3)],
+                'bullet_ranges': []}
+        assert _doc_item_ranges(dict(DOC_HEADING, message='Mix', rich=rich,
+                                     data=DOC_TABLE)) == {
+            'namedStyleType': (1, 15), 'keepWithNext': (1, 15),
+            'bold,fontSize': (1, 15), 'bold': (1, 4)}
 
 
 class _RefusingGsApi(gsapi.GsApi):
@@ -9285,6 +9616,63 @@ class TestGsApiArtTheme:
             assert plate > height + 300000
         assert height > gsapi.GsApi.TITLE_BLOCK_H_EMU
         assert height >= 2 * 1.2 * 32 * 12700
+
+    LONG_SUBTITLE = ('Harbor Heist VI Competitive Analysis · Flight '
+                     'November 1 to November 30, 2026 · December 1, 2026')
+    ART_COVER = {'image_url': 'https://cdn/a.jpg'}
+
+    @staticmethod
+    def _cover_foot(subtitle, cover):
+        """``(boxes by shape id, subtitle pt)`` of a template cover."""
+        api = _painted_api()
+        api.paint_field(api.create_presentation('Deck'), ART_THEME)
+        api.create_title_slide('p', dict(
+            cover, title='Orbit', subtitle=subtitle, legal='Confidential.'))
+        size, = [style['style']['fontSize']['magnitude']
+                 for style in _sent(api, 'updateTextStyle')
+                 if style['objectId'] == 'rbtitles']
+        return {shape['objectId']: _box(shape['elementProperties'])
+                for shape in _sent(api, 'createShape')}, size
+
+    @pytest.mark.parametrize('cover', [ART_COVER, {}], ids=['art', 'plain'])
+    def test_a_wrapped_cover_subtitle_pushes_the_legal_line_down(self,
+                                                                 cover):
+        boxes, size = self._cover_foot(self.LONG_SUBTITLE, cover)
+        _, top, width, height = boxes['rbtitles']
+        assert size == gsapi.GsApi.COVER_SUBTITLE_PT[-1] == 12
+        assert gsapi._wrapped_lines(self.LONG_SUBTITLE, width, size,
+                                    gsapi.PROSE_GLYPH_RATIO) == 2
+        assert height >= 2 * 1.2 * size * 12700
+        assert boxes['rbtitlelegal'][1] >= top + height
+
+    def test_a_wrapped_cover_subtitle_stays_on_its_plate_and_page(self):
+        kit = gsapi.GsApi
+        boxes, _ = self._cover_foot(self.LONG_SUBTITLE, self.ART_COVER)
+        _, legal_top, _, legal_h = boxes['rbtitlelegal']
+        _, plate_top, _, plate_h = boxes['rbtitleplate']
+        assert boxes['rbtitlet'][1] == kit.TITLE_BLOCK_Y_EMU
+        assert plate_top + plate_h == (legal_top + legal_h
+                                       + kit.ART_PLATE_PAD_EMU)
+        boxes, _ = self._cover_foot(self.LONG_SUBTITLE, {})
+        short, _ = self._cover_foot('November 2026', {})
+        for plain in (boxes, short):
+            _, legal_top, _, legal_h = plain['rbtitlelegal']
+            assert legal_top + legal_h == (
+                kit.PAGE_H_EMU - kit.COVER_FOOT_CLEAR_EMU)
+        assert boxes['rbtitlet'][1] < short['rbtitlet'][1]
+
+    def test_a_one_line_cover_subtitle_sets_as_it_did(self):
+        kit = gsapi.GsApi
+        boxes, size = self._cover_foot('November 2026', self.ART_COVER)
+        top = kit.TITLE_BLOCK_Y_EMU + kit.TITLE_BLOCK_H_EMU
+        left = kit.PAGE_W_EMU - kit.MARGIN_EMU - kit.TITLE_BLOCK_W_EMU
+        assert size == 14
+        assert boxes['rbtitles'] == (left, top, kit.TITLE_BLOCK_W_EMU,
+                                     300000)
+        assert boxes['rbtitlelegal'] == (left, top + 300000,
+                                         kit.TITLE_BLOCK_W_EMU, 260000)
+        assert boxes['rbtitleplate'][3] == (
+            kit.TITLE_BLOCK_H_EMU + 560000 + 2 * kit.ART_PLATE_PAD_EMU)
 
 
 def test_a_cover_with_no_picture_sits_at_the_foot_with_its_mark():

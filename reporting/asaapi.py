@@ -164,7 +164,8 @@ class AsaApi(object):
             'client_secret': client_secret,
             'scope': self.scope}
         token_headers = {'Content-Type': 'application/x-www-form-urlencoded'}
-        r = requests.post(self.token_url, data=params, headers=token_headers)
+        r = requests.post(self.token_url, data=params, headers=token_headers,
+                          timeout=utl.REQUEST_TIMEOUT)
         try:
             token = r.json()
         except json.decoder.JSONDecodeError as e:
@@ -194,7 +195,7 @@ class AsaApi(object):
             request_method = requests.get
         try:
             r = request_method(url, headers=self.headers, json=json_body,
-                               params=params)
+                               params=params, timeout=utl.REQUEST_TIMEOUT)
         except requests.exceptions.ConnectionError as e:
             logging.warning('Connection error, pausing for 60s '
                             'and retrying: {}'.format(e))
@@ -330,7 +331,8 @@ class AsaApi(object):
 
     def get_org_ids(self):
         headers = {'Authorization': 'Bearer {}'.format(self.access_token)}
-        r = requests.get(self.acls_url, headers=headers)
+        r = requests.get(self.acls_url, headers=headers,
+                         timeout=utl.REQUEST_TIMEOUT)
         if 'data' not in r.json() or not r.json()['data']:
             logging.warning('Could not get org ids.  Response: '
                             '{}'.format(r.json()))
