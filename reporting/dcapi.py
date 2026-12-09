@@ -560,11 +560,9 @@ class DcApi(object):
     def check_for_campaign_vendor_dicts(self, tdf):
         """
         Learns, from the delivery rows' placements, the vendor and campaign
-        parts a reach row's invented Placement should carry, keyed by the
-        site and campaign the report names.  A site takes its first
-        placement's vendor.  A campaign, and a campaign's site, takes the
-        one its placements share and the card's label when they name more
-        than one, as its report counts people across all of them.
+        parts a reach row's invented Placement should carry: a site's first
+        vendor, and the campaign a campaign's (or its site's) placements
+        share, else the card's label.
 
         :param tdf: The delivery rows, with their placements
         """

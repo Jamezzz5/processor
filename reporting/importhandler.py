@@ -187,7 +187,7 @@ class ImportHandler(object):
         df = kept_old_rows(df, api_df, kept_rows)
         old_reach = utl.reach_figures(df, reach_cols).notna().any(axis=1)
         new_reach = utl.reach_figures(api_df, reach_cols).notna().any(axis=1)
-        cutoff = end_date - dt.timedelta(days=api_merge)
+        cutoff = end_date - dt.timedelta(days=float(api_merge))
         frames = [
             utl.date_removal(df.loc[~old_reach], date_col[0], pd.NaT, cutoff),
             utl.date_removal(api_df.loc[~new_reach], date_col[0], start_date,

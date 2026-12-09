@@ -892,21 +892,22 @@ reach_metric_cols = (vmc.reach, vmc.reach_c, vmc.reach_d, vmc.frequency,
                      vmc.reach_p, vmc.frequency_p)
 
 
-def reach_only_rows(df):
+def reach_rows(df):
     """
-    Which processed rows carry a reach or frequency figure and no other
-    metric: a reach report's figure, which counts people and delivers
-    nothing, so no check of delivery, spend or placements reads it.
+    Which rows a reach report filled: a figure in one of its own columns
+    or, once processed, a reach or frequency metric beside no other.  A
+    report counts people and delivers nothing, so no check of delivery,
+    spend, plan or placements reads its rows.
 
-    :param df: Processed rows
-    :return: Boolean series, True for a row of reach alone
+    :param df: Raw or processed rows
+    :return: Boolean series, True for a reach report's row
     """
     alone = reach_figures(df, reach_metric_cols).gt(0).any(axis=1)
     rows = alone.to_numpy()
     other = [x for x in vmc.datafloatcol if x not in reach_metric_cols]
     delivered = reach_figures(df.loc[rows], other).gt(0).any(axis=1)
     alone.loc[rows] = ~delivered.to_numpy()
-    return alone
+    return alone | reach_report_rows(df)
 
 
 def reach_suffix(level='', daily=False):
@@ -968,13 +969,12 @@ def placement_layout(order=None):
     """
     Where a card keeps the vendor and campaign in its placements: the
     slots its auto dictionary order gives mpVendor and mpCampaign, in a
-    name as long as that order.  A card with no order, or one whose
-    order leaves a part out, uses CM360's slot for it: the second of
-    sixteen for the vendor and the sixteenth for the campaign.
+    name as long as that order.  A card with no order uses CM360's: the
+    second of sixteen for the vendor and the sixteenth for the campaign.
 
     :param order: The card's AUTO DICTIONARY ORDER values, None for none
     :return: Tuple of the name's length, the vendor slot and the
-        campaign slot, a slot None when the name has no room for it
+        campaign slot, a slot None when the order has no part for it
     """
     names = [str(x).split('::')[0].strip() for x in (order or [])]
     names = [x for x in names if x and x != 'nan']
@@ -1042,7 +1042,7 @@ def full_place_columns(full_place_cols):
             for x in full_place_cols or [] if str(x) != 'nan']
 
 
-def placement_sides(full_place_cols, column, auto_placement=dctc.FPN):
+def placement_ahead(full_place_cols, column, auto_placement=dctc.FPN):
     """
     The columns a card's full placement name joins ahead of its placement
     column, each with whether the join strips its underscores.  The auto
@@ -1057,23 +1057,22 @@ def placement_sides(full_place_cols, column, auto_placement=dctc.FPN):
     :return: Tuple of (column, strips) pairs in the full name's order
     """
     if str(auto_placement).strip() == dctc.PN:
-        return (), ()
+        return ()
     cols = full_place_columns(full_place_cols)
     names = [name for name, _ in cols]
     if column not in names:
-        return (), ()
-    at = names.index(column)
-    return tuple(cols[:at]), tuple(cols[at + 1:])
+        return ()
+    return tuple(cols[:names.index(column)])
 
 
 def joined_name(df, columns):
     """
-    A card's placement_spec in the raw keys an api's rows carry before it
-    renames them: the placement column and every column ahead of it.
+    The columns joined as full_placement_creation joins them, so a
+    reach row's parts line up with the names its dictionary splits.
 
-    :param spec: The card's placement_spec
-    :param raw_cols: Dict of each reported column name to its raw key
-    :return: The spec with its columns renamed
+    :param df: The rows to name
+    :param columns: The (column, strips) pairs to join, in order
+    :return: Series of the joined names, None when no column is carried
     """
     name = None
     for idx, (column, strips) in enumerate(columns):
@@ -1183,17 +1182,20 @@ def placement_spec(column, vendor, campaign='', order=None, ahead=(),
                    after=(), label=multi_campaign_label, full=(),
                    strips=False, known=None, platform=''):
     """
-    How a card names a reach row's placement: the column it builds
-    placements from, the vendor and campaign its placements carry, the
-    slots its dictionary order keeps them in, and the columns its full
-    placement name joins ahead of that column.
+    How a card names a reach row's placement, from card_placement.
 
     :param column: The card's placement column
-    :param vendor: The vendor part, the platform's name until known
-    :param campaign: The campaign part, '' until known
+    :param vendor: The vendor its dictionary carries most, '' for none
+    :param campaign: The campaign its dictionary carries most
     :param order: The card's AUTO DICTIONARY ORDER values, None for none
     :param ahead: The columns ahead, from placement_ahead
-    :return: Dict of column, vendor, campaign, layout and ahead
+    :param after: The columns of the full name after the placement's
+    :param label: The campaign of a row over more than one, reach_label
+    :param full: The card's Full Placement Name values
+    :param strips: Whether the full name strips the placement column
+    :param known: The vendor and campaign by full name, dictionary_parts
+    :param platform: The platform's name, the vendor of last resort
+    :return: Dict of each, the order read by placement_layout
     """
     return {'column': column, 'vendor': vendor, 'campaign': campaign,
             'layout': placement_layout(order), 'ahead': tuple(ahead),
@@ -1204,10 +1206,9 @@ def placement_spec(column, vendor, campaign='', order=None, ahead=(),
 
 def known_parts(kids, cols, spec):
     """
-    A card's placements part by part as its dictionary splits their full
-    name, the vendor and campaign being the ones the dictionary maps a
-    placement to where it maps one: a dictionary mapped by hand knows a
-    name that does not follow the card's order.
+    A card's placements part by part as its dictionary splits them, the
+    vendor and campaign as the dictionary maps each, since a hand-mapped
+    dictionary knows names that do not follow the order.
 
     :param kids: The card's delivery rows, as text
     :param cols: The (column, strips) pairs the split name joins
@@ -1232,17 +1233,13 @@ def known_parts(kids, cols, spec):
 
 def reach_parts(df, spec, reach, account=None):
     """
-    Each reach row's name part by part: what every placement under the
-    row keeps in that part of its full name (known_parts), blanks aside,
-    and '' where they differ.  A placement is under a row when it shares
-    every name the row carries, so an ad set's row reads its ads and a
-    campaign's every ad of the campaign.  An account's row, and a row
-    that names nothing, carries the vendor and campaign alone, the shape
-    the reporting reads a platform's own total by.  Where the placements
-    name more than one campaign the row takes the card's label.  A
-    vendor or campaign left blank, or a vendor they differ on, is the
-    card's dictionary's, else its placements', else for the vendor the
-    platform's name.
+    Each reach row's name part by part: what the placements under it
+    (those sharing every name it carries) agree on, '' where they
+    differ, and the card's label for more than one campaign.  An
+    account's row keeps the vendor and campaign alone, the shape the
+    reporting reads a platform's own total by.  A vendor or campaign
+    left blank falls back to the dictionary, the placements, then the
+    platform.
 
     :param df: The card's rows, delivery and reach together
     :param spec: The card's placement_spec
@@ -1296,14 +1293,9 @@ def reach_parts(df, spec, reach, account=None):
 
 def reach_name(parts, offset, lead, layout):
     """
-    A reach row's name from its parts: those from offset on, as the
-    columns ahead hold the ones before.  Where every column ahead is the
-    row's own name (lead), the first part that is neither the vendor's
-    nor the campaign's stays blank, as placement_name leaves it: that
-    blank ends an object's own name, and the reporting reads tie its
-    delivery to it by the parts up to there.  An underscore inside a
-    part becomes a space, so the dictionary's split keeps every part in
-    place.
+    A reach row's name from its parts after offset.  A row naming every
+    column ahead (lead) keeps its first free part blank, as the
+    reporting reads an object's own name up to that blank.
 
     :param parts: The row's parts by place, from reach_parts
     :param offset: How many parts the columns ahead of the name hold
@@ -1311,25 +1303,19 @@ def reach_name(parts, offset, lead, layout):
     :param layout: The card's layout from placement_layout
     :return: The underscore joined name
     """
-    length, vendor_slot, campaign_slot = layout
-    named = [str(x).replace('_', ' ') for x in parts[offset:length]]
-    free = [x for x in range(offset, length)
-            if x not in (vendor_slot, campaign_slot)]
+    length, vendor_slot, campaign_slot = shifted_layout(layout, offset)
+    named = [str(x).replace('_', ' ') for x in parts[offset:]]
+    free = [x for x in range(length) if x not in (vendor_slot, campaign_slot)]
     if lead and free:
-        named[free[0] - offset] = ''
+        named[free[0]] = ''
     return '_'.join(named)
 
 
 def name_reach_rows(df, spec):
     """
-    Gives a card's reach rows the placement its dictionary reads them by:
-    in each part of the name, what the placements under the row share
-    (reach_parts, reach_name).  The name goes in the first column a row
-    leaves blank, from the one the card builds placements from on, so a
-    row that names an ad set there is finished in the next column.  A
-    column the full name strips of underscores is passed over, as the
-    join would run the name's parts together, and a row already named
-    there, by an import before rows were named here, keeps its name.
+    Names a card's reach rows (reach_parts, reach_name) in the first
+    column each leaves blank from the placement column on.  A column the
+    full name strips is passed over, as the strip would merge the parts.
 
     :param df: The card's rows, delivery and reach together
     :param spec: The card's placement_spec, None to name no row
@@ -1375,7 +1361,7 @@ def name_reach_rows(df, spec):
     return df
 
 
-def read_card_dictionary(dict_file):
+def card_dictionary(dict_file):
     """
     A card's dictionary as it is, read and never created, so a card with
     no dictionary yet has none.
@@ -1391,53 +1377,46 @@ def read_card_dictionary(dict_file):
     return df if isinstance(df, pd.DataFrame) else None
 
 
-def dictionary_parts(df):
+def card_placement_tokens(dict_file):
     """
-    The vendor and the campaign a card's dictionary maps each full
-    placement name to, blanks left out.
+    The vendor and campaign a card's existing placements map to: the
+    values its dictionary carries most often, which a constant dictionary
+    writes into it as well.  The file is read as it is and never created,
+    so a card with no dictionary yet learns nothing.
 
-    :param df: The card's dictionary, None for none
-    :return: Dict of 'vendor' and 'campaign', each a dict by full name
-    """
-    known = {}
-    if df is None or dctc.FPN not in df.columns:
-        return known
-    keys = df[dctc.FPN].astype('U')
-    for token, col in (('vendor', dctc.VEN), ('campaign', dctc.CAM)):
-        if col not in df.columns:
-            continue
-        values = df[col].astype('U').str.strip()
-        mapped = ~blank_text(values)
-        known[token] = dict(zip(keys[mapped], values[mapped]))
-    return known
-
-
-def dictionary_tokens(df):
-    """
-    The vendor and campaign a card's dictionary carries most often, which
-    a constant dictionary writes into it as well.
-
-    :param df: The card's dictionary, None for none
+    :param dict_file: The card's FILENAME_DICTIONARY value
     :return: Tuple of the vendor and campaign, '' where none is known
     """
     tokens = {dctc.VEN: '', dctc.CAM: ''}
+    df = card_dictionary(dict_file)
+    if df is None:
+        return tokens[dctc.VEN], tokens[dctc.CAM]
     for col in tokens:
-        if df is not None and col in df.columns:
+        if col in df.columns:
             values = df[col].astype('U').str.strip()
             tokens[col] = first_mode(values[~blank_text(values)])
     return tokens[dctc.VEN], tokens[dctc.CAM]
 
 
-def card_placement_tokens(dict_file):
+def dictionary_parts(dict_file):
     """
-    The vendor and campaign a card's existing placements map to: the
-    values its dictionary carries most often.  The file is read as it is
-    and never created, so a card with no dictionary yet learns nothing.
+    The vendor and the campaign a card's dictionary maps each full
+    placement name to, blanks left out.
 
     :param dict_file: The card's FILENAME_DICTIONARY value
-    :return: Tuple of the vendor and campaign, '' where none is known
+    :return: Dict of 'vendor' and 'campaign', each a dict by full name
     """
-    return dictionary_tokens(read_card_dictionary(dict_file))
+    df = card_dictionary(dict_file)
+    known = {}
+    if df is None or dctc.FPN not in df.columns:
+        return known
+    keys = df[dctc.FPN].astype('U')
+    for token, col in (('vendor', dctc.VEN), ('campaign', dctc.CAM)):
+        if col in df.columns:
+            values = df[col].astype('U').str.strip()
+            mapped = ~blank_text(values)
+            known[token] = dict(zip(keys[mapped], values[mapped]))
+    return known
 
 
 def platform_name(key):
@@ -1456,35 +1435,32 @@ def platform_name(key):
 def card_placement(params, key=''):
     """
     How a card names its reach rows, from its vendor matrix row and
-    dictionary: the column, the slots its auto dictionary order keeps
-    the vendor and campaign in, the columns its full placement name
-    joins around that column, the vendor and campaign its placements
-    map to and the label in its api fields.
+    dictionary.
 
     :param params: The card's vendor matrix row from vendor_set
     :param key: The card's vendor key
-    :return: The card's placement_spec, None for a card whose reach rows
-        are not named here: CM360's, which its api names in the shape
-        the reporting reads its totals by, and one whose dictionary
-        splits a full name its placement column is not part of
+    :return: The card's placement_spec, None where its rows are not
+        named here: CM360 names its own, and a placement column outside
+        the full name the dictionary splits has nothing to read
     """
     column = str(params.get(vmc.placement, '') or '').strip()
     full = params.get(vmc.fullplacename)
     auto = params.get(vmc.autodicplace, dctc.FPN)
-    pairs = dict(full_place_columns(full))
+    cols = full_place_columns(full)
     by_placement = str(auto).strip() == dctc.PN
     cm360 = get_api_type(key) == vmc.api_dc_key.lower()
     if (not column or column == 'nan' or cm360
-            or not (by_placement or column in pairs)):
+            or not (by_placement or column in dict(cols))):
         return None
-    dictionary = read_card_dictionary(params.get(vmc.filenamedict))
-    vendor, campaign = dictionary_tokens(dictionary)
-    ahead, after = placement_sides(full, column, auto)
+    ahead = placement_ahead(full, column, auto)
+    after = () if by_placement else cols[len(ahead) + 1:]
+    dict_file = params.get(vmc.filenamedict)
     return placement_spec(
-        column, vendor, campaign, params.get(vmc.autodicord), ahead, after,
+        column, *card_placement_tokens(dict_file),
+        params.get(vmc.autodicord), ahead, after,
         reach_label(params.get(vmc.apifields)), full,
-        not by_placement and pairs.get(column, False),
-        dictionary_parts(dictionary), platform_name(key))
+        not by_placement and dict(cols)[column],
+        dictionary_parts(dict_file), platform_name(key))
 
 
 def reach_range_fits(sd, ed, max_days, platform):
