@@ -806,11 +806,7 @@ class RedApi(object):
     def daily_body(self, sd, ed, events=None):
         """
         The daily ad report: every delivery, video and conversion field,
-        one row per ad per day.  Reddit refuses a custom event as a field
-        and only takes it as a conversion metric.  The account's named
-        events are asked for by action source, as purchases and sign ups
-        are; every other numbered column stays website only, the count
-        it held as a field.
+        one row per ad per day
 
         :param sd: Start date to pull from
         :param ed: End date to pull to
