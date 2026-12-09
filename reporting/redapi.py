@@ -94,6 +94,7 @@ class RedApi(object):
     source_suffixes = {'WEBSITE': '', 'APP': '_app',
                        'PHYSICAL_STORE': '_offline', 'OTHER': '_other'}
     action_sources = list(source_suffixes)
+    website_sources = ['WEBSITE']
     value_fields = ['CONVERSION_PURCHASE_TOTAL_VALUE',
                     'CONVERSION_SIGNUP_TOTAL_VALUE']
     conversion_fields = [
@@ -805,25 +806,31 @@ class RedApi(object):
     def daily_body(self, sd, ed, events=None):
         """
         The daily ad report: every delivery, video and conversion field,
-        one row per ad per day.  A field asked for on its own only counts
-        website conversions, so the account's custom events are also asked
-        for by action source, as purchases and sign ups are.
+        one row per ad per day.  Reddit refuses a custom event as a field
+        and only takes it as a conversion metric.  The account's named
+        events are asked for by action source, as purchases and sign ups
+        are; every other numbered column stays website only, the count
+        it held as a field.
 
         :param sd: Start date to pull from
         :param ed: End date to pull to
         :param events: The account's custom event names by slot
         :return: The request body
         """
-        fields = self.daily_fields + list(self.custom_events_dict())
-        conversion_fields = self.conversion_fields + [
+        by_source = self.conversion_fields + [
             self.custom_event_field.format(slot, metric)
             for slot, metric in itertools.product(
                 events or {}, self.custom_event_metrics)]
+        website_only = [x for x in self.custom_events_dict()
+                        if x not in by_source]
         conversion_metrics = [
             {'conversion_field': x, 'action_sources': self.action_sources}
-            for x in conversion_fields]
-        return self.report_body(sd, ed, self.daily_breakdowns, fields,
-                                conversion_metrics)
+            for x in by_source]
+        conversion_metrics += [
+            {'conversion_field': x, 'action_sources': self.website_sources}
+            for x in website_only]
+        return self.report_body(sd, ed, self.daily_breakdowns,
+                                self.daily_fields, conversion_metrics)
 
     def request_data(self, url):
         """
