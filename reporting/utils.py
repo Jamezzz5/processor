@@ -1315,7 +1315,10 @@ def name_reach_rows(df, spec):
     """
     Names a card's reach rows (reach_parts, reach_name) in the first
     column each leaves blank from the placement column on.  A column the
-    full name strips is passed over, as the strip would merge the parts.
+    full name strips is passed over, as the strip would merge the parts,
+    and so is one the delivery rows lack, as making it adds a blank part
+    to their names.  A name ending in a blank last part keeps a trailing
+    '_', as the export glues an upload id onto the last part.
 
     :param df: The card's rows, delivery and reach together
     :param spec: The card's placement_spec, None to name no row
@@ -1336,8 +1339,6 @@ def name_reach_rows(df, spec):
             + spec['after'])
     for idx in range(len(spec['ahead']), len(cols)):
         column, strips = cols[idx]
-        # A column the delivery rows lack is out of their full name too,
-        # and making it would add a blank part to every one of them.
         missing = column not in df.columns
         if strips or (missing and (column != spec['column'] or delivery)):
             continue
@@ -1353,8 +1354,6 @@ def name_reach_rows(df, spec):
         for key, labels in named.groupby(list(named.columns)).groups.items():
             name = reach_name(key[:-2], key[-2], key[-1], spec['layout'])
             if key[-1] and last and not name.split('_')[-1]:
-                # The export glues an upload id onto the last part, so a
-                # blank there would no longer end the object's own name.
                 name += '_'
             if name.strip('_') or key[-1]:
                 df.loc[labels, column] = name

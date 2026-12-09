@@ -1074,7 +1074,6 @@ class DataSource(object):
         df = df_transform(df, self.p[vmc.transform], [], delim_cols,
                           vendor_key=self.key)
         if utl.reach_report_cols(df):
-            # Named after the transforms, as the dictionary splits them.
             df = utl.name_reach_rows(
                 df, utl.card_placement(self.p, self.key))
         df = full_placement_creation(df, self.key, dctc.FPN,
@@ -1231,7 +1230,6 @@ def import_plan_data(key, df, plan_omit_list, **kwargs):
         df = pd.DataFrame(columns=kwargs[vmc.fullplacename] + [vmc.vendorkey])
     start_date = set_start_date(df)
     df = df.loc[~df[vmc.vendorkey].isin(plan_omit_list)]
-    # A reach report's row has no spend to plan against.
     df = df.loc[~utl.reach_rows(df)]
     plan_cols = [x for x in kwargs[vmc.fullplacename] if x in df.columns]
     missing_cols = [x for x in kwargs[vmc.fullplacename]
