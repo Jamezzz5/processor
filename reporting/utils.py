@@ -182,11 +182,13 @@ def reset_implicit_index(df):
 
 
 def import_read_csv(filename, path=None, file_check=True, error_bad='error',
-                    empty_df=False, nrows=None, file_type=None):
+                    empty_df=False, nrows=None, file_type=None, dtype=None):
     """Reads a csv or xlsx from disk or from an uploaded file object.
 
     :param filename: a path, optionally with ``:::sheet`` suffixes, or a
         file object such as an upload
+    :param dtype: a pandas dtype for every column; ``str`` keeps cells as
+        the file wrote them
     :returns: a dataframe, None or empty when the file has no data
     """
     sheet_names = []
@@ -203,7 +205,7 @@ def import_read_csv(filename, path=None, file_check=True, error_bad='error',
     if not file_type:
         file_type = os.path.splitext(filename)[1].lower()
     kwargs = {'parse_dates': True, 'keep_default_na': False,
-              'na_values': na_values, 'nrows': nrows}
+              'na_values': na_values, 'nrows': nrows, 'dtype': dtype}
     if sheet_names:
         if file_type == '.xlsx':
             kwargs['sheet_name'] = sheet_names
