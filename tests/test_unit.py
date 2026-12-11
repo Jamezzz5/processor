@@ -813,6 +813,19 @@ class TestUtils:
         assert len(ndf) == 2
         os.remove(file_name)
 
+    def test_import_read_csv_dtype_keeps_cells_as_written(self, tmp_path):
+        """Inference reads a long id beside a blank as a float and drops
+        a leading zero; ``dtype=str`` returns what the file holds."""
+        file_name = str(tmp_path / 'ids.csv')
+        with open(file_name, 'w', newline='') as f:
+            f.write('id,code\n12345678901234567890,007\n,010\n')
+        inferred = utl.import_read_csv(file_name)
+        assert inferred['code'].tolist() == [7, 10]
+        ndf = utl.import_read_csv(file_name, dtype=str)
+        assert ndf['id'].tolist()[0] == '12345678901234567890'
+        assert pd.isna(ndf['id'].tolist()[1])
+        assert ndf['code'].tolist() == ['007', '010']
+
     def test_import_read_csv_narrow_title_row(self):
         """A title row narrower than the data makes pandas move the leading
         columns into an index; they come back as data so the header search
@@ -3760,6 +3773,120 @@ class TestAccountListing:
         api.username = 'nobody'
         assert api.get_ad_accounts_by_business(['b1']) == ''
         assert api.time_zone_id == 'UTC'
+
+
+class TestRsApi:
+    """Gamesight (Redshell) pulls: the client loads from a dict, lists
+    its games, and leaves the class's shared lists as it found them."""
+
+    config = {'api_key': 'test-key', 'game_name': 'Test Game'}
+    results = [
+        {'network': 'twitch', 'campaign': 'Launch',
+         'clicked_at_date': '2026-03-01', 'impressions': 100,
+         'goals': {'Install': {'count': 3},
+                   'Purchase': {'count': 1,
+                                'revenue': {'amount': 9.99,
+                                            'currency': 'USD'}}},
+         'network_reported_performance': {'spend': {'amount': 5}}},
+        {'network': 'reddit', 'campaign': 'Launch',
+         'clicked_at_date': '2026-03-02', 'impressions': 50,
+         'goals': {'Install': {'count': 2}},
+         'network_reported_performance': {'spend': {'amount': 2}}}]
+
+    @staticmethod
+    def response(data, status_code=200):
+        return Mock(status_code=status_code, text=str(data),
+                    **{'json.return_value': data})
+
+    def loaded(self, **extra):
+        api = rsapi.RsApi()
+        api.load_config_dict(dict(self.config, **extra))
+        return api
+
+    def test_load_config_dict_needs_no_file(self):
+        api = self.loaded(campaign_filter='Launch', domain='https://x.test')
+        assert (api.game_name, api.campaign_filter, api.stats_url) == (
+            'Test Game', 'Launch', 'https://x.test')
+        assert api.headers['Authorization'] == 'test-key'
+        assert rsapi.RsApi.stats_url != 'https://x.test'
+        assert api.check_config()
+
+    def test_the_game_id_comes_from_the_list_or_the_config(
+            self, monkeypatch):
+        """A refused key lists None and leaves no id, where ``len(None)``
+        used to raise; the name matches in any case; a configured id
+        skips the lookup."""
+        get = Mock(return_value=self.response({'error': 'bad key'}))
+        monkeypatch.setattr(rsapi.requests, 'get', get)
+        api = self.loaded()
+        assert api.list_games() is None
+        assert api.get_data(dt.datetime(2026, 3, 1),
+                            dt.datetime(2026, 3, 2)).empty
+        assert not api.game_id
+        get.return_value = self.response(None)
+        assert api.list_games() is None
+        games = [{'id': 5, 'name': 'Other'}, {'id': 7, 'name': 'TEST game'}]
+        get.return_value = self.response({'games': games})
+        assert api.list_games() == games
+        api.get_id()
+        assert api.game_id == 7
+        get.reset_mock()
+        api = self.loaded(game_id=42)
+        api.get_id()
+        assert api.game_id == 42
+        get.assert_not_called()
+
+    def test_unattributed_composes_with_the_trigger_date(self):
+        api = self.loaded()
+        groups = list(rsapi.RsApi.def_groups)
+        fields = list(rsapi.RsApi.def_fields)
+        plain = api.get_request_data('2026-03-01', '2026-03-02', None)
+        assert plain['filters'] == {
+            'start_date': '2026-03-01', 'end_date': '2026-03-02',
+            'include_unattributed': False}
+        both = api.get_request_data(
+            '2026-03-01', '2026-03-02', ['Unattributed', 'DateTriggered'])
+        assert both['filters'] == {
+            'start_triggered_at_date': '2026-03-01',
+            'end_triggered_at_date': '2026-03-02',
+            'include_unattributed': True}
+        assert 'triggered_at_date' in both['groups']
+        assert 'clicked_at_date' not in both['groups']
+        both['groups'].append('changed')
+        plain['fields'].append('changed')
+        assert rsapi.RsApi.def_groups == groups
+        assert rsapi.RsApi.def_fields == fields
+
+    def test_results_flatten_to_goal_columns(self):
+        """``goals - <goal> - <measure> - <leaf>``, a plain number's leaf
+        the ``0`` pandas names it; a Display pull no longer grows the
+        class's nested list for every later card."""
+        api = self.loaded()
+        api.r = self.response({'results': self.results})
+        df = api.data_to_df(None)
+        assert df['goals - Install - count - 0'].tolist() == [3, 2]
+        assert df['goals - Purchase - revenue - amount'].tolist()[0] == 9.99
+        assert (df['goals - Purchase - revenue - currency'].tolist()[0]
+                == 'USD')
+        assert pd.isna(df['goals - Purchase - count - 0'].tolist()[1])
+        assert df['network'].tolist() == ['twitch', 'reddit']
+        for _ in range(2):
+            df = api.data_to_df(['Display'])
+            assert rsapi.RsApi.nested_cols == ['goals']
+            assert 'goals' not in df.columns
+            assert ('network_reported_performance - spend - amount - 0'
+                    in df.columns)
+
+    def test_a_dead_handshake_is_given_up_on(self, monkeypatch):
+        """An SSL error was retried without a count, so one endpoint
+        that never answered held its job until the job was killed."""
+        post = Mock(side_effect=requests.exceptions.SSLError('handshake'))
+        monkeypatch.setattr(rsapi.requests, 'post', post)
+        monkeypatch.setattr(rsapi.time, 'sleep', Mock())
+        api = self.loaded()
+        with pytest.raises(SystemExit):
+            api.make_request(api.stats_url, method='POST', body={})
+        assert post.call_count == rsapi.RsApi.max_attempts
 
 
 class TestSimApi:
