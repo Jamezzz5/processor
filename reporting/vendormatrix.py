@@ -1076,6 +1076,9 @@ class DataSource(object):
             if 'StringReplaceAll' in str(self.p[vmc.transform]) else []
         df = df_transform(df, self.p[vmc.transform], [], delim_cols,
                           vendor_key=self.key)
+        if utl.reach_report_cols(df):
+            df = utl.name_reach_rows(
+                df, utl.card_placement(self.p, self.key))
         df = full_placement_creation(df, self.key, dctc.FPN,
                                      self.p[vmc.fullplacename])
         return df
@@ -1148,8 +1151,31 @@ class DataSource(object):
         df = utl.apply_rules(df, self.vm_rules, utl.POST, **self.p)
         return df
 
+    def drop_unused_reach(self, df):
+        """
+        Drops reach rows with no figure in a column the card maps or
+        keeps, which would process to rows of zeros.  A row with
+        delivery stays, whatever a transform wrote in its reach columns.
+
+        :param df: the raw df
+        :returns: the df without those rows
+        """
+        cols = utl.reach_report_cols(df)
+        if not cols:
+            return df
+        mapped = [x for col in vmc.datafloatcol for x in self.p.get(col, [])]
+        kept = utl.col_removal(df.iloc[:0], self.key,
+                               self.p.get(vmc.dropcol, []), warn=False)
+        used = [x for x in cols if x in mapped or x in kept.columns]
+        delivered = utl.reach_figures(
+            df, [x for x in mapped if x not in cols]).gt(0).any(axis=1)
+        reach = utl.reach_figures(df, cols).notna().any(axis=1) & ~delivered
+        return df.loc[~reach | utl.reach_report_rows(df, used)]
+
     def import_data(self):
         self.df = self.get_raw_df()
+        if self.df is not None and not self.df.empty:
+            self.df = self.drop_unused_reach(self.df)
         if self.df is None or self.df.empty:
             return self.df
         self.df = self.get_and_merge_dictionary(self.df)
@@ -1207,6 +1233,7 @@ def import_plan_data(key, df, plan_omit_list, **kwargs):
         df = pd.DataFrame(columns=kwargs[vmc.fullplacename] + [vmc.vendorkey])
     start_date = set_start_date(df)
     df = df.loc[~df[vmc.vendorkey].isin(plan_omit_list)]
+    df = df.loc[~utl.reach_rows(df)]
     plan_cols = [x for x in kwargs[vmc.fullplacename] if x in df.columns]
     missing_cols = [x for x in kwargs[vmc.fullplacename]
                     if x not in df.columns]
@@ -1410,8 +1437,10 @@ def df_single_transform(df, transform, delim_cols=None, vendor_key=None):
                         'not in datasource.'.format(transform_type, cols[0],
                                                     cols[1]))
             return df
-        df[cols[0]] = (df[cols[0]].astype(str) + '_'
-                       + df[cols[1]].astype(str))
+        joined = df[cols[0]].astype(str) + '_' + df[cols[1]].astype(str)
+        unnamed = (df[cols[0]].isna() & df[cols[1]].isna()
+                   & utl.reach_report_rows(df))
+        df[cols[0]] = joined.where(~unnamed)
         df.drop(cols[1], axis=1, inplace=True)
     elif transform_type == vmc.transform_raw_translate:
         tc = dct.DictTranslationConfig()

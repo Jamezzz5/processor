@@ -68,7 +68,6 @@ level_params = {AdsInsights.Level.campaign: campaign_params,
                 AdsInsights.Level.adset: adset_params,
                 AdsInsights.Level.account: account_params}
 
-vendor_name = 'Meta'
 reach_metrics = ['reach', 'frequency']
 reach_reports = [
     (AdsInsights.Level.campaign, utl.reach_suffix('campaign'), 'all_days'),
@@ -128,8 +127,6 @@ class FbApi(object):
         self.access_token = None
         self.act_id = None
         self.campaign_filter = None
-        self.placement = utl.placement_spec(col_name_dic['ad_name'],
-                                            vendor_name)
         self.config_list = []
         self.warn_config_list = []
         self.date_lists = None
@@ -195,12 +192,12 @@ class FbApi(object):
         breakdowns = []
         action_breakdowns = []
         attribution_window = []
-        reports = reach_reports
+        reports = reach_reports if utl.pull_reach(items) else []
         fields = def_fields[:]
         time_breakdown = 1
         screenshots = False
         level = AdsInsights.Level.ad
-        for item in items:
+        for item in utl.report_fields(items):
             if item == 'Actions':
                 fields.extend(fields_actions)
             if item == 'Age':
@@ -233,8 +230,6 @@ class FbApi(object):
                 level = AdsInsights.Level.campaign
             if item == 'Screenshots':
                 screenshots = True
-            if item == utl.no_reach_field:
-                reports = []
         return fields, breakdowns, action_breakdowns, attribution_window,\
             time_breakdown, level, screenshots, reports
 
@@ -289,15 +284,13 @@ class FbApi(object):
     def suffix_reach(self, df, suffix):
         """
         Names a reach report's measures apart from the delivery rows so
-        neither overwrites the other, dates a whole range row to the end
-        of its range so each run's row replaces the last, and gives its
-        rows the card's placement, in the card's placement column under
-        the key the api reports it by.  The filter the request was
-        narrowed to stands in while the card's campaign is not known.
+        neither overwrites the other, and dates a whole range row to the
+        end of its range so each run's row replaces the last.  The rows
+        are placed when the card is processed, beside its delivery.
 
         :param df: One completed async job's rows
         :param suffix: The reach report's column suffix, blank for delivery
-        :return: The rows with reach and frequency renamed and placed
+        :return: The rows with reach and frequency renamed
         """
         if not suffix:
             return df
@@ -305,9 +298,7 @@ class FbApi(object):
             df, {x: col_name_dic[x] for x in reach_metrics}, suffix)
         if 'no_date' in suffix and 'date_stop' in df.columns:
             df['date_start'] = df['date_stop']
-        raw_cols = {v: k for k, v in col_name_dic.items()}
-        spec = utl.raw_placement_spec(self.placement, raw_cols)
-        return utl.name_reach_rows(df, spec, self.campaign_filter or '')
+        return df
 
     @staticmethod
     def get_data_default_check(sd, ed, fields):

@@ -735,6 +735,15 @@ class _FakeS3(object):
         return 'https://b.s3.amazonaws.com/{}'.format(key)
 
 
+def _sides(full, column, auto=dctc.FPN):
+    """The columns ahead of a card's placement column and after it, as
+    utl.card_placement reads them."""
+    ahead = utl.placement_ahead(full, column, auto)
+    if auto == dctc.PN:
+        return ahead, ()
+    return ahead, utl.full_place_columns(full)[len(ahead) + 1:]
+
+
 class TestUtils:
     def test_string_to_date_survives_a_number_shaped_like_a_date(self):
         """A metric in the date column is not a date, and not a crash."""
@@ -924,14 +933,21 @@ class TestUtils:
 
     def test_placement_layout(self):
         """A card's dictionary order says where its placements keep the
-        vendor and campaign; a card with none uses CM360's slots."""
+        vendor and campaign; a card with none uses CM360's slots, and a
+        part an order leaves out has no slot, as any slot given it would
+        be another column's."""
         assert utl.placement_layout() == (16, 1, 15)
         assert utl.placement_layout(['nan']) == (16, 1, 15)
         order = ['mpVendor', 'mpAgency', 'mpCampaign:::0:::_', 'mpMisc',
                  'mpMisc']
         assert utl.placement_layout(order) == (5, 0, 2)
-        assert utl.placement_layout(['mpAgency', 'mpCampaign']) == (2, 1, 1)
+        assert utl.placement_layout(['mpAgency', 'mpCampaign']) == (
+            2, None, 1)
         assert utl.placement_layout(['mpAgency']) == (1, None, None)
+        assert utl.placement_layout(['mpMisc'] * 20) == (20, None, None), (
+            'a long order with no campaign names no sixteenth part for it')
+        split = ['mpVendor', 'mpCampaign:: - ::mpCampaign Type']
+        assert utl.placement_layout(split) == (2, 0, 1)
 
     def test_placement_name(self):
         """Vendor and campaign in the card's slots, every other part
@@ -954,29 +970,391 @@ class TestUtils:
         assert utl.placement_name('Reddit', 'Pre Order',
                                   (1, None, None)) == ''
 
-    def test_placement_spec_and_name_reach_rows(self):
-        """Every reach row gets the card's vendor and campaign in the
-        card's placement column where it is blank; a row already naming
-        an object there keeps it, and the campaign given stands in while
-        the card's is unknown."""
+    def test_placement_spec(self):
+        """A spec carries the card's column, tokens, slots, the columns
+        around the column, its label, its full name, whether that strips
+        the column, what its dictionary maps and its platform."""
         spec = utl.placement_spec('Ad Name', 'Reddit')
         assert spec == {'column': 'Ad Name', 'vendor': 'Reddit',
-                        'campaign': '', 'layout': (16, 1, 15),
-                        'ahead': ()}
-        df = pd.DataFrame({'Ad Name': ['Real ad', '', float('nan')],
-                           'reach': [1, 2, 3]})
-        df = utl.name_reach_rows(df, spec, 'Filter')
-        assert df['Ad Name'].tolist() == [
-            'Real ad', utl.placement_name('Reddit', 'Filter'),
-            utl.placement_name('Reddit', 'Filter')]
-        card = utl.placement_spec('ad_name', 'Reddit', 'Pre Order',
-                                  ['mpAgency', 'mpVendor', 'mpMisc',
-                                   'mpCampaign', 'mpSize', 'mpMisc'])
-        rows = utl.name_reach_rows(pd.DataFrame({'reach': [1]}), card,
-                                   'Filter')
-        assert rows['ad_name'].iloc[0] == '_Reddit__Pre Order__', (
-            'the card\'s campaign beats the filter')
+                        'campaign': '', 'layout': (16, 1, 15), 'ahead': (),
+                        'after': (), 'label': 'Multi-campaign', 'full': (),
+                        'strips': False, 'known': {}, 'platform': ''}
+        card = utl.placement_spec(
+            'Ad Set Name', 'Meta', 'Launch', ['mpVendor', 'mpCampaign'],
+            [('Campaign Name', True)], [('Ad Name', False)], 'Always On',
+            ['::Campaign Name', 'Ad Set Name', 'Ad Name'], True,
+            {'vendor': {'a': 'Meta'}}, 'Facebook')
+        assert card['layout'] == (2, 0, 1)
+        assert card['ahead'] == (('Campaign Name', True),)
+        assert card['after'] == (('Ad Name', False),)
+        assert card['label'] == 'Always On'
+        assert card['full'] == (('Campaign Name', True),
+                                ('Ad Set Name', False), ('Ad Name', False))
+        assert (card['strips'], card['known'], card['platform']) == (
+            True, {'vendor': {'a': 'Meta'}}, 'Facebook')
+
+    NAME_FULL = ['::Campaign Name', 'Ad Set Name', 'Ad Name']
+    NAME_ORDER = ['mpMisc', 'mpBudget', 'mpVendor', 'mpCountry/Region',
+                  'mpCampaign', 'mpCreative']
+    NAME_REACH = 'Reach - no_date - campaign_report'
+    NAME_DELIVERY = [('Camp_A', 'PO1_Meta_US_Launch', 'Video 1'),
+                     ('Camp_A', 'PO1_Meta_US_Launch', 'Video 2'),
+                     ('Camp_A', 'PO1_Meta_CA_Launch', 'Video 1'),
+                     ('Camp_B', 'PO2_Instagram_US_Pre Order', 'Static')]
+
+    @classmethod
+    def _name_card(cls, auto=dctc.FPN, order=None, **kwargs):
+        """A card placed by ad set whose dictionary says Facebook and
+        Dictionary, as utl.card_placement would read it."""
+        ahead, after = _sides(cls.NAME_FULL, 'Ad Set Name', auto)
+        return utl.placement_spec(
+            'Ad Set Name', 'Facebook', 'Dictionary', order or cls.NAME_ORDER,
+            ahead, after, full=cls.NAME_FULL, **kwargs)
+
+    @classmethod
+    def _name_rows(cls, delivery, reach):
+        """Delivery rows then reach rows, each (campaign, ad set, ad)."""
+        df = pd.DataFrame(
+            list(delivery) + list(reach),
+            columns=[x.removeprefix('::') for x in cls.NAME_FULL])
+        df['Impressions'] = [1] * len(delivery) + [None] * len(reach)
+        df[cls.NAME_REACH] = [None] * len(delivery) + [10] * len(reach)
+        return df
+
+    def test_reach_rows_take_what_their_placements_share(self):
+        """Each reach row carries, part by part, what the placements
+        under it share: a campaign's its own ads, whatever the card's
+        other campaigns say, and the account's every ad.  A part they
+        differ on stays blank, more than one campaign is the card's
+        label, and vendors that differ, or no placement at all, leave
+        the card's own.  A row that names its ad set keeps that name and
+        is finished in the next column, here with only the blank that
+        ends its own name, as its ads share nothing more."""
+        reach = [('Camp_A', None, None), ('Camp_B', None, None),
+                 (None, None, None), ('Camp_C', None, None),
+                 ('Camp_A', 'PO1_Meta_US_Launch', None)]
+        df = utl.name_reach_rows(self._name_rows(self.NAME_DELIVERY, reach),
+                                 self._name_card())
+        assert df['Ad Set Name'].tolist() == [
+            x[1] for x in self.NAME_DELIVERY] + [
+            '_Meta__Launch_', '_Instagram_US_Pre Order_Static',
+            '_Facebook__Multi-campaign_', '_Facebook__Dictionary_',
+            'PO1_Meta_US_Launch']
+        assert df['Ad Name'].iloc[4:8].isna().all()
+        assert df['Ad Name'].iloc[8] == '_'
+
+    def test_reach_parts(self):
+        """The parts are laid out by their place in the full name, the
+        row's own names included; the blank that ends them is the
+        name's to leave, not theirs.  A row that names nothing has the
+        vendor and campaign alone."""
+        rows = self._name_rows(self.NAME_DELIVERY, [('Camp_A', None, None),
+                                                    (None, None, None)])
+        parts = utl.reach_parts(rows, self._name_card(),
+                                rows[self.NAME_REACH].notna())
+        assert parts.index.tolist() == [4, 5]
+        assert parts.loc[4].tolist() == [
+            'CampA', 'PO1', 'Meta', '', 'Launch', '']
+        assert parts.loc[5].tolist() == [
+            '', '', 'Facebook', '', 'Multi-campaign', '']
+
+    def test_an_account_row_carries_its_vendor_and_campaign_alone(self):
+        """A row that names nothing reads every ad of the card, but its
+        name keeps the vendor and campaign alone around blanks, though
+        its ads agree on the budget: the reporting tells a platform's
+        own total from a placement by that shape."""
+        rows = self._name_rows(self.NAME_DELIVERY[:3], [(None, None, None)])
+        df = utl.name_reach_rows(rows, self._name_card())
+        assert df['Ad Set Name'].iloc[-1] == '_Meta__Launch_'
+        assert df['Ad Set Name'].iloc[-1] == utl.placement_name(
+            'Meta', 'Launch', utl.shifted_layout(
+                utl.placement_layout(self.NAME_ORDER), 1))
+
+    def test_an_account_row_naming_its_account_keeps_the_report_shape(
+            self):
+        """An account's daily row may fill the column its placements
+        name the account by, as DV360's does its advertiser; its report
+        is still the platform's own total, so it keeps the vendor and
+        campaign alone though its ads share their country."""
+        rows = self._name_rows(self.NAME_DELIVERY[:2],
+                               [('Camp_A', None, None)])
+        rows['Reach - vendor_report'] = rows.pop(self.NAME_REACH)
+        df = utl.name_reach_rows(rows, self._name_card())
+        assert df['Ad Set Name'].iloc[-1] == '_Meta__Launch_'
+        object_row = self._name_rows(self.NAME_DELIVERY[:2],
+                                     [('Camp_A', None, None)])
+        named = utl.name_reach_rows(object_row, self._name_card())
+        assert named['Ad Set Name'].iloc[-1] == '_Meta_US_Launch_'
+        parts = utl.reach_parts(object_row, self._name_card(),
+                                object_row[self.NAME_REACH].notna(),
+                                pd.Series([False, False, True]))
+        assert parts.loc[2].tolist() == [
+            '', '', 'Meta', '', 'Launch', '']
+
+    def test_a_blank_ends_a_rows_own_names(self):
+        """A campaign's row keeps the part after its own name blank, the
+        budget here, though its ads share it: the reporting reads take
+        the parts up to the first blank as the platform campaign and tie
+        its ads' delivery to the row by them."""
+        rows = self._name_rows(self.NAME_DELIVERY[:2],
+                               [('Camp_A', None, None)])
+        df = utl.name_reach_rows(rows, self._name_card())
+        assert df['Ad Set Name'].iloc[-1] == '_Meta_US_Launch_'
+        full = vm.full_placement_creation(df, 'API_x', dctc.FPN,
+                                          self.NAME_FULL)[dctc.FPN]
+        assert full.iloc[-1].split('_')[:2] == ['CampA', '']
+        assert full.iloc[0].split('_')[:2] == ['CampA', 'PO1']
+
+    def test_reach_label_is_the_cards(self):
+        """A row over more than one campaign takes the card's label."""
+        rows = self._name_rows(self.NAME_DELIVERY, [(None, None, None)])
+        df = utl.name_reach_rows(rows, self._name_card(label='Always On'))
+        assert df['Ad Set Name'].iloc[-1] == '_Facebook__Always On_'
+
+    def test_a_card_with_no_dictionary_reads_its_own_ads(self):
+        """Before a card has a dictionary, a vendor its ads differ on is
+        the one most of them name, and so is the campaign of a row with
+        no ad of its own."""
+        spec = dict(self._name_card(), vendor='', campaign='')
+        rows = self._name_rows(self.NAME_DELIVERY, [(None, None, None),
+                                                    ('Camp_C', None, None)])
+        df = utl.name_reach_rows(rows, spec)
+        assert df['Ad Set Name'].tolist()[4:] == [
+            '_Meta__Multi-campaign_', '_Meta__Launch_']
+
+    def test_a_placement_is_read_where_the_dictionary_reads_it(self):
+        """A three part name never reaches the campaign slot, so it says
+        nothing on the campaign and the others' stands.  Its last part
+        sits in the vendor slot, where the dictionary reads it too, so
+        the vendors differ and the card's stands."""
+        delivery = self.NAME_DELIVERY[:3] + [('Camp_A', 'Tracking', 'Pixel')]
+        df = utl.name_reach_rows(
+            self._name_rows(delivery, [('Camp_A', None, None)]),
+            self._name_card())
+        assert df['Ad Set Name'].iloc[-1] == '_Facebook__Launch_'
+
+    def test_a_named_row_is_finished_where_its_names_stop(self):
+        """On a card whose ads carry the vendor and campaign, an ad
+        group's row names its ad group and takes what its ads share in
+        the next column; a campaign's row takes it in the placement
+        column.  A name an import gave before rows were named at
+        processing is kept, and finished in the next column like an ad
+        group's."""
+        full = ['::campaign', 'adgroup', 'ad']
+        reach = 'reach - no_date - adgroup_report'
+        ahead, after = _sides(full, 'adgroup')
+        spec = utl.placement_spec(
+            'adgroup', 'TikTok', '',
+            ['mpMisc', 'mpTargeting', 'mpBudget', 'mpVendor', 'mpCampaign'],
+            ahead, after, full=full)
+        df = pd.DataFrame({
+            'campaign': ['C1'] * 5,
+            'adgroup': ['Fans', 'Players', 'Fans', None, '__Old_Name'],
+            'ad': ['PO_TikTok_Launch', 'PO_TikTok_Launch', None, None, None],
+            reach: [None, None, 5, 7, 9]})
+        df = utl.name_reach_rows(df, spec)
+        assert df['adgroup'].tolist()[2:] == [
+            'Fans', '_PO_TikTok_Launch', '__Old_Name']
+        assert df['ad'].iloc[2] == '_TikTok_Launch'
+        assert df['ad'].isna().iloc[3]
+        assert df['ad'].iloc[4] == '_', (
+            'its old name reaches past the order, leaving only the blank')
+
+    def test_a_dictionary_mapped_by_hand_names_the_vendor_and_campaign(
+            self):
+        """A name that does not follow the card's order is read as its
+        dictionary maps it, so a hand mapping outranks the split."""
+        delivery = [('Camp_A', 'Spring_Promo', 'Video A')]
+        known = {'vendor': {'CampA_Spring_Promo_Video A': 'Reddit'},
+                 'campaign': {'CampA_Spring_Promo_Video A': 'Launch'}}
+        rows = self._name_rows(delivery, [('Camp_A', None, None)])
+        df = utl.name_reach_rows(rows, self._name_card(known=known))
+        name = df['Ad Set Name'].iloc[-1].split('_')
+        assert (name[1], name[3]) == ('Reddit', 'Launch')
+        plain = utl.name_reach_rows(
+            self._name_rows(delivery, [('Camp_A', None, None)]),
+            self._name_card())
+        assert plain['Ad Set Name'].iloc[-1].split('_')[1] == 'Promo'
+
+    def test_the_platform_is_the_vendor_of_last_resort(self):
+        """With no dictionary and no placement naming a vendor, the row
+        carries the platform's name, as the adapters gave it."""
+        rows = self._name_rows([('Camp_A', 'PO1', None)],
+                               [('Camp_A', None, None)])
+        spec = dict(self._name_card(), vendor='', campaign='',
+                    platform='Meta')
+        parts = utl.reach_parts(rows, spec, rows[self.NAME_REACH].notna())
+        assert parts.loc[1, 2] == 'Meta'
+        spec['platform'] = ''
+        parts = utl.reach_parts(rows, spec, rows[self.NAME_REACH].notna())
+        assert parts.loc[1, 2] == ''
+
+    def test_a_stripped_column_is_passed_over(self):
+        """A column the full name strips of underscores would run the
+        name's parts together, so an ad set's row is not named there,
+        and a campaign's row whose placement column is stripped is named
+        in the next column, its parts read as the strip leaves them."""
+        full = ['::Campaign Name', 'Ad Set Name', '::Ad Name']
+        ahead, after = _sides(full, 'Ad Set Name')
+        spec = utl.placement_spec(
+            'Ad Set Name', 'Facebook', '', self.NAME_ORDER, ahead, after,
+            full=full)
+        rows = self._name_rows(self.NAME_DELIVERY,
+                               [('Camp_A', 'PO1_Meta_US_Launch', None)])
+        assert utl.name_reach_rows(rows, spec)['Ad Name'].isna().iloc[-1]
+        full = ['::Campaign Name', '::Ad Set Name', 'Ad Name']
+        order = ['mpMisc', 'mpMisc', 'mpVendor', 'mpCampaign']
+        spec = utl.card_placement({
+            vmc.placement: 'Ad Set Name', vmc.fullplacename: full,
+            vmc.autodicord: order, vmc.filenamedict: 'nan'}, 'API_x')
+        assert spec['strips']
+        rows = self._name_rows([('Camp_A', 'PO1_US', 'Meta_Launch')],
+                               [('Camp_A', np.nan, np.nan)])
+        df = vm.full_placement_creation(
+            utl.name_reach_rows(rows, spec), 'API_x', dctc.FPN, full)
+        assert df['Ad Set Name'].iloc[-1] == 'nan'
+        assert df[dctc.FPN].tolist() == ['CampA_PO1US_Meta_Launch',
+                                         'CampA_nan_Meta_Launch']
+
+    def test_a_placement_column_the_rows_lack_is_not_made(self):
+        """A placement column the file does not carry is out of the
+        delivery's full name, so naming leaves it out rather than add a
+        blank part to every placement."""
+        rows = self._name_rows(self.NAME_DELIVERY[:2],
+                               [('Camp_A', None, None)]).drop(
+            columns='Ad Set Name')
+        df = utl.name_reach_rows(rows, self._name_card())
+        assert 'Ad Set Name' not in df.columns
+        joined = vm.full_placement_creation(df, 'API_x', dctc.FPN,
+                                            self.NAME_FULL)[dctc.FPN]
+        assert joined.tolist()[:2] == ['CampA_Video 1', 'CampA_Video 2']
+
+    def test_an_object_row_keeps_its_blank_with_nothing_more_shared(self):
+        """An ad set whose ads share nothing after its name still gets
+        the blank that ends its own name, so its key stops there when
+        the export glues its upload id onto the last part."""
+        full = ['::Campaign Name', 'Ad Set Name', 'Ad Name']
+        order = ['mpMisc', 'mpVendor', 'mpCampaign', 'mpCreative']
+        ahead, after = _sides(full, 'Ad Set Name')
+        spec = utl.placement_spec('Ad Set Name', 'Meta', 'Launch', order,
+                                  ahead, after, full=full)
+        delivery = [('Camp_A', 'Meta_Launch', 'Video 1'),
+                    ('Camp_A', 'Meta_Launch', 'Video 2')]
+        rows = self._name_rows(delivery, [('Camp_A', 'Meta_Launch', None)])
+        df = vm.full_placement_creation(
+            utl.name_reach_rows(rows, spec), 'API_x', dctc.FPN, full)
+        exported = df[dctc.FPN].iloc[-1] + '42'
+        assert exported.split('_')[:4] == ['CampA', 'Meta', 'Launch', '']
+
+    def test_zero_filled_delivery_rows_stay_placements(self):
+        """A transform may write 0 into the reach columns of delivery
+        rows; a reach row is one with a figure above zero, so they are
+        still the placements a reach row reads."""
+        rows = self._name_rows(self.NAME_DELIVERY[:2],
+                               [('Camp_A', None, None)])
+        rows[self.NAME_REACH] = rows[self.NAME_REACH].fillna(0)
+        df = utl.name_reach_rows(rows, self._name_card())
+        assert df['Ad Set Name'].tolist() == [
+            'PO1_Meta_US_Launch', 'PO1_Meta_US_Launch', '_Meta_US_Launch_']
+
+    def test_a_card_split_by_its_placement_column_still_ties_its_rows(self):
+        """A dictionary that splits the placement column alone reads the
+        parts there, and a campaign's row still reads its own ads."""
+        spec = self._name_card(dctc.PN, ['mpBudget', 'mpVendor',
+                                         'mpCountry/Region', 'mpCampaign'])
+        assert (spec['ahead'], spec['after']) == ((), ())
+        reach = [('Camp_A', None, None), ('Camp_B', None, None)]
+        df = utl.name_reach_rows(self._name_rows(self.NAME_DELIVERY, reach),
+                                 spec)
+        assert df['Ad Set Name'].tolist()[4:] == [
+            '_Meta__Launch', '_Instagram_US_Pre Order']
+
+    def test_name_reach_rows_leaves_what_it_cannot_name(self):
+        """No spec, no reach column or no reach row changes nothing;
+        reach rows with no delivery beside them take the card's own
+        parts."""
+        rows = self._name_rows(self.NAME_DELIVERY, [('Camp_A', None, None)])
+        card = self._name_card()
+        assert utl.name_reach_rows(rows, None) is rows
         assert utl.name_reach_rows(pd.DataFrame(), card).empty
+        plain = rows.drop(columns=self.NAME_REACH)
+        assert utl.name_reach_rows(plain, card) is plain
+        delivery = rows.iloc[:4]
+        assert utl.name_reach_rows(delivery, card) is delivery
+        alone = utl.name_reach_rows(rows.iloc[4:].copy(), card)
+        assert alone['Ad Set Name'].tolist() == ['_Facebook__Dictionary_']
+
+    def test_reach_name(self):
+        """A name is its parts from the columns ahead on; a row whose
+        own names run up to it leaves the first part that is neither
+        the vendor's nor the campaign's blank."""
+        parts = ['Camp', 'PO1', 'Meta', 'US', 'Launch', 'Video_1']
+        layout = (6, 2, 4)
+        assert utl.reach_name(parts, 1, False, layout) == (
+            'PO1_Meta_US_Launch_Video 1')
+        assert utl.reach_name(parts, 1, True, layout) == (
+            '_Meta_US_Launch_Video 1')
+        assert utl.reach_name(parts, 2, True, layout) == (
+            'Meta__Launch_Video 1')
+        assert utl.reach_name(parts, 4, True, layout) == 'Launch_'
+        assert utl.reach_name(parts, 6, True, layout) == ''
+
+    def test_shared_values(self):
+        """One value across a group's rows is carried, blanks aside; rows
+        that differ take what the caller says and blanks nothing.  A df
+        is read a column at a time."""
+        values = pd.Series(['Launch', 'Launch', None, 'Launch', 'Pre Order',
+                            '', 'nan'])
+        by = pd.Series(['a', 'a', 'a', 'b', 'b', 'c', 'c'])
+        assert utl.shared_values(values, by, 'Many').to_dict() == {
+            'a': 'Launch', 'b': 'Many', 'c': ''}
+        assert utl.shared_values(values, by).to_dict() == {
+            'a': 'Launch', 'b': '', 'c': ''}
+        parts = pd.DataFrame({0: ['PO1', 'PO1', 'PO2'],
+                              1: ['Meta', None, 'Meta']})
+        shared = utl.shared_values(parts, pd.Series(['a', 'a', 'a']))
+        assert shared.to_dict('index') == {'a': {0: '', 1: 'Meta'}}
+
+    def test_joined_name_and_parts_ahead(self):
+        """A name is joined as the vendor matrix joins one: a stripped
+        column is one part, a blank reads nan, runs of spaces are one
+        and a column the file does not carry is left out, leaving a
+        blank part ahead when it is the first."""
+        df = pd.DataFrame({'Campaign Name': ['A_B', 'C'],
+                           'Ad Set Name': ['x_y  z ', float('nan')]})
+        cols = [('Campaign Name', True), ('Ad Set Name', False),
+                ('Missing', False)]
+        assert utl.joined_name(df, cols).tolist() == ['AB_x_y z', 'C_nan']
+        assert utl.parts_ahead(df, cols).tolist() == [3, 2]
+        assert utl.parts_ahead(df, ()).tolist() == [0, 0]
+        assert utl.joined_name(df, [('Missing', False)]) is None
+        joined = vm.full_placement_creation(
+            df.copy(), 'API_x', dctc.FPN,
+            ['::Campaign Name', 'Ad Set Name', 'Missing'])
+        assert joined[dctc.FPN].tolist() == ['AB_x_y z', 'C_nan']
+        late = [('Missing', False)] + cols[:2]
+        assert utl.joined_name(df, late).tolist() == ['_AB_x_y z', '_C_nan']
+        assert utl.parts_ahead(df, late[:1]).tolist() == [1, 1]
+        assert utl.parts_ahead(df, late[:2]).tolist() == [2, 2]
+        joined = vm.full_placement_creation(
+            df.copy(), 'API_x', dctc.FPN,
+            ['Missing', '::Campaign Name', 'Ad Set Name'])
+        assert joined[dctc.FPN].tolist() == ['_AB_x_y z', '_C_nan']
+
+    def test_named_ahead(self):
+        """A row names the columns ahead when none is blank; a first
+        column the file lacks leaves a blank part there, a later one
+        leaves none."""
+        df = pd.DataFrame({'Campaign Name': ['A', None, 'C'],
+                           'Ad Set Name': ['x', 'y', None]})
+        ahead = [('Campaign Name', True), ('Ad Set Name', False)]
+        assert utl.named_ahead(df, ahead).tolist() == [True, False, False]
+        assert utl.named_ahead(df, ()).tolist() == [True] * 3
+        assert utl.named_ahead(
+            df, [('Missing', False)] + ahead[:1]).tolist() == [False] * 3
+        assert utl.named_ahead(
+            df, ahead[:1] + [('Missing', False)]).tolist() == [
+            True, False, True]
 
     def test_card_placement_tokens(self):
         """The vendor and campaign a card's placements map to are the
@@ -1001,36 +1379,78 @@ class TestUtils:
         finally:
             os.remove(path)
 
-    def test_set_card_placement(self):
-        """The importhandler hands a reach-capable api the card's placement
-        column, dictionary order and tokens; a blank value keeps the api's
-        own default for that part and an api without reach rows is left
-        alone."""
+    def test_card_placement(self):
+        """A card's placement column, dictionary order, tokens, mapping
+        and label make its spec; a card with no dictionary yet carries
+        none.  CM360 names its own totals, and a placement column the
+        split never reaches is left alone."""
         name = 'test_reach_tokens.csv'
         utl.dir_check(utl.dict_path)
         path = os.path.join(utl.dict_path, name)
-        pd.DataFrame({dctc.FPN: ['a'], dctc.VEN: ['Reddit'],
+        pd.DataFrame({dctc.FPN: ['a'], dctc.VEN: ['Reddit Ads'],
                       dctc.CAM: ['Pre Order']}).to_csv(path, index=False)
+        order = ['mpAgency', 'mpVendor', 'mpMisc', 'mpCampaign', 'mpSize',
+                 'mpMisc']
+        params = {vmc.placement: 'Ad Group Name', vmc.filenamedict: name,
+                  vmc.autodicord: order,
+                  vmc.fullplacename: ['::Campaign Name', 'Ad Group Name',
+                                      'Ad Name'],
+                  vmc.apifields: ['Reach Label::Always On']}
         try:
-            api = redapi.RedApi()
-            utl.set_card_placement(api, {
-                vmc.placement: 'Ad Group Name', vmc.filenamedict: name,
-                vmc.autodicord: ['mpAgency', 'mpVendor', 'mpMisc',
-                                 'mpCampaign', 'mpSize', 'mpMisc']})
-            assert api.placement == utl.placement_spec(
-                'Ad Group Name', 'Reddit', 'Pre Order',
-                ['mpAgency', 'mpVendor', 'mpMisc', 'mpCampaign', 'mpSize',
-                 'mpMisc'])
+            spec = utl.card_placement(params, 'API_Reddit_Launch')
         finally:
             os.remove(path)
-        api = redapi.RedApi()
-        utl.set_card_placement(api, {vmc.placement: 'nan',
-                                     vmc.filenamedict: 'nan',
-                                     vmc.autodicord: ['nan']})
-        assert api.placement == utl.placement_spec('Ad Name', 'Reddit')
-        other = object()
-        utl.set_card_placement(other, {vmc.placement: 'Placement'})
-        assert not hasattr(other, 'placement')
+        assert spec == utl.placement_spec(
+            'Ad Group Name', 'Reddit Ads', 'Pre Order', order,
+            [('Campaign Name', True)], [('Ad Name', False)], 'Always On',
+            params[vmc.fullplacename], False,
+            {'vendor': {'a': 'Reddit Ads'}, 'campaign': {'a': 'Pre Order'}},
+            'Reddit')
+        fresh = utl.card_placement(
+            dict(params, **{vmc.apifields: ['nan']}), 'API_Reddit_Launch')
+        assert (fresh['vendor'], fresh['campaign'], fresh['label'],
+                fresh['known']) == ('', '', utl.multi_campaign_label, {})
+        assert utl.card_placement(params, 'API_DCM_Launch') is None
+        for column in ('nan', 'Creative'):
+            assert utl.card_placement(
+                dict(params, **{vmc.placement: column}), 'API_Reddit') is None
+        alone = utl.card_placement(dict(params, **{
+            vmc.placement: 'Creative', vmc.autodicplace: dctc.PN}))
+        assert (alone['column'], alone['ahead'], alone['after']) == (
+            'Creative', (), ())
+        assert utl.card_placement({}, 'API_Reddit') is None
+
+    def test_dictionary_parts(self, tmp_path, monkeypatch):
+        """A card's dictionary is read as it is and never made, and its
+        vendor and campaign are read by full name, blanks left out."""
+        monkeypatch.chdir(tmp_path)
+        assert utl.card_dictionary('nan') is None
+        assert utl.dictionary_parts('none.csv') == {}
+        assert not os.path.exists(os.path.join(utl.dict_path, 'none.csv'))
+        utl.dir_check(utl.dict_path)
+        pd.DataFrame({dctc.FPN: ['a', 'b', 'c'],
+                      dctc.VEN: ['Meta', None, 'Meta'],
+                      dctc.CAM: ['Launch', 'Pre Order', 'nan']}).to_csv(
+            os.path.join(utl.dict_path, 'card.csv'), index=False)
+        assert utl.dictionary_parts('card.csv') == {
+            'vendor': {'a': 'Meta', 'c': 'Meta'},
+            'campaign': {'a': 'Launch', 'b': 'Pre Order'}}
+
+    def test_platform_name(self):
+        """An API card's platform goes by the plan's partner name."""
+        assert utl.platform_name('API_Facebook_Launch') == 'Facebook'
+        assert utl.platform_name('API_Tiktok_A') == 'TikTok'
+        for key in ('Rawfile_Meta', 'API_Nothing_A', '', None):
+            assert utl.platform_name(key) == ''
+
+    def test_row_key(self):
+        """Rows key alike by the columns given and every row keys alike
+        by none, which is how an account's row reads every ad."""
+        df = pd.DataFrame({'a': ['x', 'x ', 'y'], 'b': ['1', '2', '1']})
+        assert utl.row_key(df, []).tolist() == [''] * 3
+        keys = utl.row_key(df, ['a'])
+        assert keys[0] == keys[1] != keys[2]
+        assert utl.row_key(df, ['a', 'b']).nunique() == 3
 
     def test_shifted_layout(self):
         """A name starting parts into the split name moves its slots back
@@ -1055,6 +1475,8 @@ class TestUtils:
         assert utl.placement_ahead(full, 'Ad Set Name', dctc.PN) == ()
         assert utl.placement_ahead(full, 'Creative') == ()
         assert utl.placement_ahead(None, 'Ad Name') == ()
+        assert utl.full_place_columns('::A|B') == [('A', True), ('B', False)]
+        assert utl.full_place_columns(['nan']) == []
 
     REACH_ORDER = ['mpMisc', 'mpBudget', 'mpVendor', 'mpCountry/Region',
                    'mpTargeting:::0:::_', 'mpCreative:::2:::_', 'mpCopy',
@@ -1065,105 +1487,159 @@ class TestUtils:
     REACH_CARDS = {
         'meta by ad set': dict(
             full=META_FULL, placement='Ad Set Name', vendor='Meta',
-            order=REACH_ORDER, campaign_cols=['Campaign Name']),
+            order=REACH_ORDER, campaign_cols=['Campaign Name'],
+            named='Ad Set Name', named_at=1),
         'meta by ad': dict(
             full=META_FULL, placement='Ad Name', vendor='Meta',
-            order=REACH_ORDER, campaign_cols=['Campaign Name']),
+            order=REACH_ORDER, campaign_cols=['Campaign Name'],
+            named='Ad Set Name', named_at=1),
         'google': dict(
             full=['::Campaign', 'Ad group', 'Ad', 'Display URL'],
             placement='Ad group', vendor='YouTube', order=REACH_ORDER,
-            campaign_cols=['Campaign']),
+            campaign_cols=['Campaign'], named='Ad group', named_at=1),
         'dv360': dict(
             full=['::Advertiser', '::Campaign', '::Insertion Order',
                   'Line Item', 'Creative'],
             placement='Creative', vendor='DV360',
             order=['mpMisc', 'mpMisc'] + REACH_ORDER,
-            campaign_cols=['Advertiser', 'Campaign']),
+            campaign_cols=['Advertiser', 'Campaign'], named='Line Item',
+            named_at=3),
         'split by placement': dict(
             full=META_FULL, placement='Ad Set Name', vendor='Meta',
             order=REACH_ORDER, campaign_cols=['Campaign Name'],
-            auto=dctc.PN),
+            named='Ad Set Name', named_at=0, auto=dctc.PN),
     }
 
-    @staticmethod
-    def _imported_reach_rows(card, rows):
-        """Reach rows through an import of the card: the api names them,
-        the vendor matrix joins each one's full placement name, and the
-        auto dictionary splits whichever column the card points it at.
+    @classmethod
+    def _processed_reach_rows(cls, card, delivery, reach):
+        """Reach rows as a card's processing names them from the
+        delivery beside them: the vendor matrix then joins each one's
+        full placement name, and the auto dictionary splits whichever
+        column the card points it at.
 
-        :returns: The rows with their full name and the dictionary's
-            mpVendor and mpCampaign
+        :returns: The reach rows with their full name and the
+            dictionary's mpVendor and mpCampaign
         """
         auto = card.get('auto', dctc.FPN)
-        api = types.SimpleNamespace(placement=utl.placement_spec(
-            card['placement'], card['vendor'], 'Launch'))
-        utl.set_card_placement(api, {
+        spec = utl.card_placement({
             vmc.placement: card['placement'], vmc.filenamedict: 'nan',
             vmc.autodicord: card['order'], vmc.fullplacename: card['full'],
-            vmc.autodicplace: auto})
-        df = utl.name_reach_rows(pd.DataFrame(rows), api.placement)
+            vmc.autodicplace: auto}, 'API_x')
+        df = pd.concat([pd.DataFrame(delivery), pd.DataFrame(reach)],
+                       ignore_index=True)
         raw_cols = [x.removeprefix('::') for x in card['full']]
         df = df.reindex(columns=list(dict.fromkeys(list(df) + raw_cols)))
+        df = utl.name_reach_rows(df, spec)
         df = vm.full_placement_creation(df, 'API_x', dctc.FPN, card['full'])
+        rows = df.loc[pd.to_numeric(df[cls.NAME_REACH],
+                                    errors='coerce').notna()]
         err = Mock(get=Mock(
-            return_value=df[[dctc.FPN, card['placement']]].copy()))
+            return_value=rows[[dctc.FPN, card['placement']]].copy()))
         split = dct.Dict.split_error_df(err, list(card['order']), auto)
         return split[[dctc.FPN, dctc.VEN, dctc.CAM]]
 
     @pytest.mark.parametrize('card', list(REACH_CARDS))
-    def test_reach_rows_split_into_the_cards_vendor_and_campaign(self, card):
-        """A platform campaign's reach row reads as the card's vendor and
-        campaign once the full placement name puts the card's other
-        columns ahead of it, and each platform campaign stays a placement
-        of its own whose name begins as its delivery's does, then a blank
-        part -- what the reporting reads tie its delivery by."""
+    def test_reach_rows_split_into_their_own_vendor_and_campaign(self, card):
+        """A platform campaign's reach row reads as the vendor and
+        campaign its own ads carry, once the full placement name puts
+        the card's other columns ahead of it, and each platform campaign
+        stays a placement of its own whose name begins as its delivery's
+        does, then a blank part -- what the reporting reads tie its
+        delivery by."""
         card = self.REACH_CARDS[card]
-        names = ['KH_Launch_Franchise Fans', 'KH_Launch_JRPG Players']
-        rows = [dict({col: f'Square Enix {name}' if col == 'Advertiser'
-                      else name for col in card['campaign_cols']},
-                     reach=reach)
-                for name, reach in zip(names, (400000, 2900000))]
-        split = self._imported_reach_rows(card, rows)
+        size = len(card['campaign_cols'])
+        layout = utl.shifted_layout(utl.placement_layout(card['order']),
+                                    card['named_at'])
+        names = {'KH_Launch_Franchise Fans': 'Launch',
+                 'KH_Pre Order_JRPG Players': 'Pre Order'}
+        owned = [{col: f'Square Enix {name}' if col == 'Advertiser'
+                  else name for col in card['campaign_cols']}
+                 for name in names]
+        lower = {'Ad Set Name': 'US_Fans', 'Ad Name': 'Video_1',
+                 'Ad group': 'US_Fans', 'Ad': 'Video_1',
+                 'Insertion Order': 'IO_1', 'Line Item': 'LI_1',
+                 'Creative': 'Video_1', 'Display URL': 'kh.com'}
+        delivery = [dict(lower, **row, **{card['named']: utl.placement_name(
+            card['vendor'], campaign, layout)})
+                    for row, campaign in zip(owned, names.values())]
+        reach = [dict(row, **{self.NAME_REACH: reach})
+                 for row, reach in zip(owned, (400000, 2900000))]
+        split = self._processed_reach_rows(card, delivery, reach)
         assert split[dctc.VEN].tolist() == [card['vendor']] * 2
-        assert split[dctc.CAM].tolist() == ['Launch'] * 2
+        assert split[dctc.CAM].tolist() == list(names.values()), (
+            'each platform campaign reads its own ads')
         assert split[dctc.FPN].nunique() == 2, (
             'two platform campaigns are two placements, never one sum')
-        delivery = pd.DataFrame([dict(
-            row, **{'Ad Set Name': 'US_Fans', 'Ad Name': 'Video_1',
-                    'Ad group': 'US_Fans', 'Ad': 'Video_1',
-                    'Insertion Order': 'IO_1', 'Line Item': 'LI_1',
-                    'Creative': 'Video_1', 'Display URL': 'kh.com'})
-            for row in rows])
-        delivery = vm.full_placement_creation(delivery, 'API_x', dctc.FPN,
-                                              card['full'])
-        size = len(card['campaign_cols'])
-        for fpn, delivered in zip(split[dctc.FPN], delivery[dctc.FPN]):
+        delivered = vm.full_placement_creation(
+            pd.DataFrame(delivery), 'API_x', dctc.FPN, card['full'])
+        for fpn, delivery_name in zip(split[dctc.FPN], delivered[dctc.FPN]):
             parts = fpn.split('_')
-            assert parts[:size] == delivered.split('_')[:size]
+            assert parts[:size] == delivery_name.split('_')[:size]
             assert parts[size] in ('', 'nan'), fpn
 
-    def test_fbapi_names_reach_rows_by_raw_keys(self):
-        """Facebook names its rows before renaming them, so the columns
-        ahead of the placement are read by their raw keys: an ad set's
-        whole range row on a card placed by ad starts as many parts in as
-        its campaign and ad set names make."""
-        api = fbapi.FbApi()
-        api.campaign_filter = 'KH'
-        utl.set_card_placement(api, {
-            vmc.placement: 'Ad Name', vmc.filenamedict: 'nan',
-            vmc.autodicord: self.REACH_ORDER,
-            vmc.fullplacename: self.META_FULL,
-            vmc.autodicplace: dctc.FPN})
-        df = pd.DataFrame({'campaign_name': ['KH_Launch', 'KH_Launch'],
-                           'adset_name': [None, 'US_Fans_Video'],
-                           'reach': [5, 3], 'frequency': [2, 1.5],
-                           'date_start': ['2026-10-01'] * 2,
-                           'date_stop': ['2026-10-20'] * 2})
-        df = api.suffix_reach(df, utl.reach_suffix('campaign'))
-        layout = utl.placement_layout(self.REACH_ORDER)
-        assert df['ad_name'].tolist() == [
-            utl.placement_name('Meta', 'KH', utl.shifted_layout(layout, 2)),
-            utl.placement_name('Meta', 'KH', utl.shifted_layout(layout, 4))]
+    def test_reach_label_and_report_fields(self):
+        """A card's label is the text after Reach Label:: in its fields,
+        and neither it nor No Reach is a field a report reads."""
+        assert utl.reach_label(None) == utl.multi_campaign_label
+        assert utl.reach_label(['nan']) == 'Multi-campaign'
+        assert utl.reach_label(['Reach Label::']) == 'Multi-campaign'
+        fields = ['Campaign', utl.no_reach_field, 'Reach Label::Always On']
+        assert utl.reach_label(fields) == 'Always On'
+        assert utl.report_fields(fields) == ['Campaign']
+        assert utl.report_fields(['nan']) == []
+        assert utl.report_fields(None) == []
+
+    def test_reach_report_rows(self):
+        """A row is a reach report's when a column named for a level
+        holds a figure above zero.  A zero is the fill a mapped column
+        gets on delivery rows; a placement's own reach, a path report
+        and the dates beside a figure are not a level's."""
+        df = pd.DataFrame({
+            'Reach - no_date - campaign_report': [0.0, 9.0, None, None, None],
+            'reach - vendor_report': [None, None, 4.0, None, None],
+            'Unique Reach: Total Reach - no_date': [None, None, None, 5, None],
+            'Total Conversions - path_report': [None, None, None, None, 3.0],
+            'CM360 endDate - no_date - campaign_report': ['2026-01-01'] * 5})
+        assert utl.reach_report_rows(df).tolist() == [
+            False, True, True, False, False]
+        assert utl.reach_report_rows(
+            pd.DataFrame({'Impressions': [1]})).tolist() == [False]
+        assert utl.reach_figures(df, ['reach - vendor_report', 'x']).columns[
+            0] == 'reach - vendor_report'
+
+    def test_reach_report_cols(self):
+        """A report's columns are the ones named for a level; its rows
+        can be read from some of them alone."""
+        df = pd.DataFrame(columns=[
+            'Impressions', 'Reach - vendor_report',
+            'reach - no_date - adgroup_report',
+            'Unique Reach: Total Reach - no_date', 'Reach'])
+        assert utl.reach_report_cols(df) == [
+            'Reach - vendor_report', 'reach - no_date - adgroup_report']
+        rows = pd.DataFrame({'Reach - vendor_report': [0, 4],
+                             'reach - no_date - adgroup_report': [3, None]})
+        assert utl.reach_report_rows(rows).tolist() == [True, True]
+        assert utl.reach_report_rows(
+            rows, ['Reach - vendor_report']).tolist() == [False, True]
+        assert utl.reach_report_rows(rows, []).tolist() == [False, False]
+
+    def test_reach_rows(self):
+        """A row is a reach report's when a reach or frequency metric is
+        its only figure, or a report's own column holds one; delivery
+        beside a figure, or no figure at all, is not.  Rows are read by
+        position, whatever their index."""
+        df = pd.DataFrame({
+            vmc.impressions: [5, 0, 0, 3, 0, 0],
+            vmc.cost: [1.0, 0, 0, 0, 0, 0],
+            vmc.reach_p: [0, 9, 0, 9, 0, 0],
+            vmc.frequency_p: [0, 1.5, 0, 0, 0, 0],
+            vmc.reach: [0, 0, 0, 0, 7, 0],
+            'reach - vendor_report': [0, 0, 0, 0, 0, 4]},
+            index=[0, 0, 1, 1, 2, 2])
+        assert utl.reach_rows(df).tolist() == [
+            False, True, False, False, True, True]
+        assert utl.reach_rows(
+            pd.DataFrame({'Impressions': [1]})).tolist() == [False]
 
     def test_pull_reach(self):
         assert utl.pull_reach(None)
@@ -6356,6 +6832,27 @@ class TestImportPlanData:
         assert 'mpPackacge Description' not in result.columns
         assert dctc.CAM in result.columns
 
+    def test_reach_rows_are_left_out_of_the_plan_check(
+            self, tmp_path, monkeypatch):
+        """A reach report's row has no spend to plan against and is often
+        named above any one campaign, so its campaign and vendor never
+        reach the error report the Clean tab reads; a delivery row's
+        still do."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(vm.dct.Dict, 'apply_functions', lambda self: None)
+        df = pd.DataFrame({
+            vmc.vendorkey: ['API_Tiktok'] * 3,
+            dctc.CAM: ['Launch', utl.multi_campaign_label, 'Launch'],
+            dctc.VEN: ['TikTok', 'TikTok', 'Reddit'],
+            vmc.impressions: [5.0, 0.0, 3.0], vmc.reach_p: [0.0, 900.0, 0.0],
+            vmc.date: pd.to_datetime(['2026-01-01'] * 3)})
+        error_file = 'PLANNET_ERROR_REPORT.csv'
+        kwargs = {vmc.fullplacename: [dctc.CAM, dctc.VEN],
+                  vmc.filenamedict: dctc.PFN, vmc.filenameerror: error_file}
+        vm.import_plan_data(vm.plan_key, df.copy(), [], **kwargs)
+        error = pd.read_csv(os.path.join(utl.error_path, error_file))
+        assert error[dctc.FPN].tolist() == ['Launch_TikTok', 'Launch_Reddit']
+
     def test_set_start_date(self):
         test_data = {
             vmc.date: ['2024-12-17', '2024-12-16', '2024-12-18']
@@ -7766,14 +8263,10 @@ class TestDcApiPathToConversion:
 
 
 class TestApiReachRows:
-    """Every reach-capable adapter names its reach rows the same way:
+    """Every reach-capable adapter hands the import the same reach rows:
     measures suffixed per report, whole range rows dated to the range
-    end, and the card's placement, its vendor and campaign in the slots
-    the card's placements keep them, in the card's placement column."""
-
-    @staticmethod
-    def placed(df, vendor, campaign, column):
-        return df[column].tolist() == [utl.placement_name(vendor, campaign)]
+    end, and no placement, which the card's processing gives them
+    beside its delivery."""
 
     @staticmethod
     def tik_pages(sd, ed, params):
@@ -7781,59 +8274,59 @@ class TestApiReachRows:
             return pd.DataFrame({'advertiser_id': ['9'], 'reach': [7],
                                  'frequency': [1.0],
                                  tikapi.TikApi.new_date: ['2026-01-02']})
-        return pd.DataFrame({'campaign_name': ['Camp'], 'reach': [5],
-                             'frequency': [2.0]})
+        return pd.DataFrame({'campaign_name': ['Camp', 'Idle'],
+                             'reach': [5, 0], 'frequency': [2.0, 0.0]})
 
-    def test_meta_rows_take_the_cards_placement(self):
+    def test_meta_rows_are_suffixed_and_left_unplaced(self):
         api = fbapi.FbApi()
-        api.campaign_filter = 'Launch'
         account = api.suffix_reach(pd.DataFrame({
             'account_name': ['Acct'], 'reach': [10], 'frequency': [1.5]}),
             fbapi.reach_reports[-1][1])
         assert account['Reach - vendor_report'].iloc[0] == 10
-        assert self.placed(account, fbapi.vendor_name, 'Launch', 'ad_name')
-        campaign = api.suffix_reach(pd.DataFrame({
-            'campaign_name': ['Camp'], 'reach': [1], 'frequency': [1]}),
-            fbapi.reach_reports[0][1])
-        assert 'Reach - no_date - campaign_report' in campaign.columns
-        assert self.placed(campaign, fbapi.vendor_name, 'Launch', 'ad_name'), (
-            'the filter stands in until the card\'s campaign is known')
-        api.placement = utl.placement_spec(
-            'Ad Set Name', 'Facebook', 'Announce',
-            ['mpAgency', 'mpVendor', 'mpCampaign', 'mpMisc'])
+        assert 'ad_name' not in account.columns, (
+            'the filter no longer stands in for a campaign')
         adset = api.suffix_reach(pd.DataFrame({
-            'campaign_name': ['Camp', 'Camp'], 'adset_name': ['Set 1', ''],
-            'reach': [1, 2], 'frequency': [1, 1]}), fbapi.reach_reports[1][1])
-        assert adset['adset_name'].tolist() == [
-            'Set 1', '_Facebook_Announce_'], (
-            'a named ad set keeps its name; the card\'s parts fill the rest')
-        assert 'ad_name' not in adset.columns
+            'campaign_name': ['Camp'], 'adset_name': ['Set 1'],
+            'reach': [1], 'frequency': [1]}), fbapi.reach_reports[1][1])
+        assert 'Reach - no_date - adset_report' in adset.columns
+        assert adset['adset_name'].tolist() == ['Set 1']
         delivery = pd.DataFrame({'reach': [1]})
         assert api.suffix_reach(delivery, '') is delivery
         assert api.reach_cols == utl.reach_columns(
             ['Reach', 'Frequency'], [x[1] for x in fbapi.reach_reports])
 
-    def test_tiktok_rows_are_placed_and_dated(self, monkeypatch):
+    def test_meta_reach_fields_leave_the_report_alone(self):
+        """No Reach drops the reach reports and a label only names their
+        rows; neither reads as an attribution window or a breakdown."""
+        api = fbapi.FbApi()
+        assert api.parse_fields(['Actions'])[-1] == fbapi.reach_reports
+        assert api.parse_fields(['Actions', utl.no_reach_field])[-1] == []
+        labelled = api.parse_fields(['Reach Label::Attribution Test'])
+        assert labelled[3] == []
+        assert labelled[-1] == fbapi.reach_reports
+        windows = api.parse_fields(['Attribution::7::1'])[3]
+        assert windows == ['7d_click', '1d_view']
+
+    def test_tiktok_rows_are_dated(self, monkeypatch):
         api = tikapi.TikApi()
         monkeypatch.setattr(api, 'request_pages', self.tik_pages)
         whole = api.request_reach_report('2026-01-01', '2026-01-30',
                                          api.reach_reports[0])
+        assert whole['campaign_name'].tolist() == ['Camp', 'Idle']
         assert whole[api.old_date].iloc[0] == '2026-01-30 00:00:00'
         assert whole['reach - no_date - campaign_report'].iloc[0] == 5
-        assert self.placed(whole, api.vendor_name, '', 'ad_name')
-        api.placement = utl.placement_spec('ad_name', 'TikTok', 'Announce')
+        assert 'ad_name' not in whole.columns
         daily = api.request_reach_report('2026-01-01', '2026-01-30',
                                          api.reach_reports[-1])
         assert daily[api.old_date].iloc[0] == '2026-01-02'
         assert daily['reach - vendor_report'].iloc[0] == 7
-        assert self.placed(daily, 'TikTok', 'Announce', 'ad_name')
         api.campaign_id = 'Launch'
         assert api.request_reach_report('2026-01-01', '2026-01-30',
                                         api.reach_reports[-1]).empty
         assert api.request_reach_report('2025-01-01', '2026-01-30',
                                         api.reach_reports[0]).empty
 
-    def test_dv360_rows_are_placed_and_dated(self):
+    def test_dv360_rows_are_dated(self):
         api = dbapi.DbApi()
         api.campaign_ids = ['12', '34']
         suffix = api.reach_reports[-1]['suffix']
@@ -7843,13 +8336,12 @@ class TestApiReachRows:
             suffix)
         assert daily['Date'].iloc[0] == '2026/01/02'
         assert daily['{} - vendor_report'.format(metric)].iloc[0] == 9
-        assert self.placed(daily, api.vendor_name, '12,34', 'Creative')
-        api.placement = utl.placement_spec('Line Item', 'DV360', 'Pre Order')
+        assert 'Creative' not in daily.columns, (
+            'the campaign ids no longer stand in for a campaign')
         whole = api.suffix_reach(pd.DataFrame({
             'Campaign': ['Camp'], metric: [9]}),
             api.reach_reports[0]['suffix'], dt.datetime(2026, 1, 1))
         assert whole['Date'].iloc[0] == '2026/01/01'
-        assert self.placed(whole, 'DV360', 'Pre Order', 'Line Item')
         items = api.suffix_reach(pd.DataFrame({
             'Campaign': ['Camp'], 'Line Item': ['LI 1'], metric: [9]}),
             api.reach_reports[2]['suffix'], dt.datetime(2026, 1, 1))
@@ -7857,7 +8349,17 @@ class TestApiReachRows:
         assert api.daily_reach_cols == utl.reach_columns(
             list(api.reach_metrics.values()), [suffix])
 
-    def test_google_ads_rows_are_placed(self):
+    def test_dv360_reach_fields_add_no_metrics(self):
+        """Any other field adds the viewability metrics to the report."""
+        api = dbapi.DbApi()
+        sd, ed = dt.datetime(2026, 1, 1), dt.datetime(2026, 1, 30)
+        api.parse_fields(sd, ed, [utl.no_reach_field,
+                                  'Reach Label::Always On'])
+        assert api.default_metrics == list(api.base_metrics)
+        api.parse_fields(sd, ed, ['Viewability'])
+        assert set(api.view_metrics) <= set(api.default_metrics)
+
+    def test_google_ads_rows_are_dated(self):
         api = awapi.AwApi()
         df = api.suffix_reach(pd.DataFrame({
             'Campaign': ['Camp', 'Search'], 'Unique users': [4, None],
@@ -7865,17 +8367,15 @@ class TestApiReachRows:
             api.daily_reach_suffix)
         assert len(df) == 1, 'a campaign type without the metrics is dropped'
         assert df['Unique users - campaign_report'].iloc[0] == 4
-        assert self.placed(df, api.vendor_name, '', 'Ad')
-        api.placement = utl.placement_spec('Ad', 'Google', 'Announce')
+        assert 'Ad' not in df.columns
         dated = api.suffix_reach(pd.DataFrame({
             'Campaign': ['Camp'], 'Unique users': [4]}), api.reach_suffix,
             dt.datetime(2026, 1, 1))
         assert dated['Day'].iloc[0] == '2026-01-01'
         assert 'Unique users - no_date - campaign_report' in dated.columns
-        assert self.placed(dated, 'Google', 'Announce', 'Ad')
         assert api.suffix_reach(pd.DataFrame({'Campaign': ['x']}), '').empty
 
-    def test_reddit_rows_are_placed(self, monkeypatch):
+    def test_reddit_rows_are_dated(self, monkeypatch):
         api = redapi.RedApi()
         monkeypatch.setattr(api, 'add_names_to_df',
                             lambda df, level_col: df.assign(campaign='Camp'))
@@ -7886,18 +8386,22 @@ class TestApiReachRows:
         assert whole[date_col].iloc[0] == '2026-01-01'
         assert whole['Reach - no_date - campaign_report'].iloc[0] == 3
         assert whole['Campaign Name'].iloc[0] == 'Camp'
-        assert self.placed(whole, api.vendor_name, '', 'Ad Name')
-        api.placement = utl.placement_spec(
-            'Ad Name', 'Reddit', 'Pre Order',
-            ['mpAgency', 'mpVendor', 'mpMisc', 'mpCampaign', 'mpSize',
-             'mpMisc'])
+        assert 'Ad Name' not in whole.columns
         daily = api.reach_to_df(
             [{'date': '2026-01-02', 'reach': 8, 'frequency': 1.0}],
             api.reach_reports[-1], dt.datetime(2026, 1, 1))
         assert daily[date_col].iloc[0] == '2026-01-02'
         assert daily['Reach - vendor_report'].iloc[0] == 8
-        assert daily['Ad Name'].tolist() == ['_Reddit__Pre Order__']
         assert utl.placement_col not in daily.columns
+
+    def test_reddit_reach_fields_are_not_an_account(self):
+        """Reddit reads any other field as the account to open."""
+        api = redapi.RedApi()
+        api.get_data_default_check(None, None, [
+            'nan', utl.no_reach_field, 'Reach Label::Always On'])
+        assert api.account is None
+        api.get_data_default_check(None, None, ['My Account'])
+        assert api.account == 'My Account'
 
     def test_cm360_follows_the_shared_grammar_and_shape(self):
         api = dcapi.DcApi()
@@ -7923,6 +8427,66 @@ class TestApiReachRows:
         assert no_site[utl.placement_col].tolist() == [
             utl.placement_name('', 'CampPart')]
         assert api.add_placement_name(named) is named
+
+    def test_cm360_campaign_part_is_what_its_placements_share(self):
+        """A campaign's report counts people across all its placements,
+        so its row carries the campaign they share and the card's label
+        when they name more than one; a placement too short to name one
+        says nothing.  A site keeps its first placement's vendor."""
+        api = dcapi.DcApi()
+        name = utl.placement_name
+        tdf = pd.DataFrame({
+            'Campaign': ['One', 'One', 'Two', 'Two', 'Three'],
+            'Site (CM360)': ['Site A', 'Site A', 'Site A', 'Site B',
+                             'Site B'],
+            utl.placement_col: [
+                name('Meta', 'Launch'), 'Tracking', name('Meta', 'Launch'),
+                name('Reddit', 'Pre Order'), 'Tracking']})
+        api.check_for_campaign_vendor_dicts(tdf)
+        assert api.campaign_dict == {
+            'One': 'Launch', 'Two': utl.multi_campaign_label, 'Three': ''}
+        assert api.vendor_dict == {'Site A': 'Meta', 'Site B': 'Reddit'}
+        assert api.site_campaign_dict[('Two', 'Site A')] == 'Launch', (
+            'a site counts its own placements\' people')
+        reach = api.add_placement_name(pd.DataFrame({
+            'Campaign': ['Two', 'Two', 'Two'],
+            'Site (CM360)': ['Site A', 'Site B', 'Site C']}))
+        assert [x.split('_')[utl.placement_campaign_part]
+                for x in reach[utl.placement_col]] == [
+            'Launch', 'Pre Order', utl.multi_campaign_label]
+        campaign = api.add_placement_name(pd.DataFrame({'Campaign': ['Two']}))
+        assert campaign[utl.placement_col].iloc[0].endswith(
+            utl.multi_campaign_label)
+        sd, ed = dt.datetime(2026, 1, 1), dt.datetime(2026, 1, 30)
+        api.parse_fields(sd, ed, ['Reach Label::Always On'])
+        assert api.date_range == {'startDate': '2026-01-01',
+                                  'endDate': '2026-01-30'}, (
+            'a label leaves the card its dates')
+        api.check_for_campaign_vendor_dicts(tdf)
+        assert api.campaign_dict['Two'] == 'Always On'
+        api.parse_fields(sd, ed, None)
+        assert api.reach_label == utl.multi_campaign_label
+
+    def test_every_level_report_is_told_from_delivery(self):
+        """The plan check leaves out the rows of any report an api names
+        for a level, so every such column has to be one
+        utl.reach_report_rows knows; CM360's placement reports and its
+        path report name real placements and stay in."""
+        apis = (fbapi.FbApi(), tikapi.TikApi(), awapi.AwApi(), dbapi.DbApi(),
+                redapi.RedApi())
+        for api in apis:
+            for col in api.reach_cols:
+                assert utl.reach_report_rows(pd.DataFrame({col: [1]})).all(), (
+                    col)
+        metric = 'Unique Reach: Impression Reach'
+        cm360 = {' - no_date - campaign_report': True,
+                 ' - no_date - vendor_report': True,
+                 ' - campaign_report': True, ' - vendor_report': True,
+                 ' - no_date': False, '': False,
+                 dcapi.DcApi.path_suffix: False}
+        for suffix, level in cm360.items():
+            rows = pd.DataFrame({'{}{}'.format(metric, suffix): [1]})
+            assert utl.reach_report_rows(rows).all() == level, suffix
 
 
 class _ReachApi(object):
@@ -9383,6 +9947,44 @@ class TestDayOneFixes:
         found = check.find_placements_not_in_mp(df)
         assert found[dctc.PN].tolist() == ['Snapchat_UK_Launch_ad1']
 
+    def test_a_row_of_reach_alone_is_no_unplanned_placement(self):
+        """A reach report's row is a figure, not a placement to plan or
+        translate.  A placement with delivery beside such a figure still
+        is one, and so is a row with no figure at all."""
+        df = pd.DataFrame({
+            vmc.vendorkey: [vmc.api_mp_key] + ['API_Facebook_A'] * 5,
+            dctc.VEN: ['Meta'] * 6,
+            dctc.PN: ['PO_Meta_US_Launch', '_Meta__Launch',
+                      'PO_Meta_UK_Launch', 'PO_Meta_UK_Launch',
+                      'PO_Meta_CA_Launch', 'PO_Meta_DE_Launch'],
+            vmc.impressions: [0, 0, 0, 9, 0, 0],
+            vmc.reach_p: [0, 400, 30, 0, 0, 0],
+            'Reach - vendor_report': [0, 0, 0, 0, 0, 12]})
+        check = az.CheckPlacementsNotInMp.__new__(az.CheckPlacementsNotInMp)
+        found = check.find_placements_not_in_mp(df)
+        assert found[dctc.PN].tolist() == [
+            'PO_Meta_CA_Launch', 'PO_Meta_UK_Launch']
+
+    def test_reach_rows_stay_out_of_the_campaign_tables(self):
+        """A reach report's row delivers nothing, so the topline and the
+        errant metric check leave it out: under a label it would read as
+        a campaign with no spend and an unusually low net cost."""
+        df = pd.DataFrame({
+            vmc.vendorkey: ['API_Facebook_A'] * 3,
+            dctc.VEN: ['Meta'] * 3,
+            dctc.CAM: ['Launch', 'Launch', utl.multi_campaign_label],
+            vmc.impressions: [100.0, 50.0, 0.0], vmc.clicks: [5.0, 1.0, 0.0],
+            vmc.cost: [10.0, 5.0, 0.0], vmc.reach_p: [0.0, 0.0, 900.0]})
+        aly = az.Analyze(df=df, matrix=_matrix([
+            {vmc.vendorkey: 'API_Facebook_A'}]))
+        assert aly.get_table_without_format().index.tolist() == ['Launch']
+        everything = aly.generate_df_table([dctc.CAM], [vmc.impressions])
+        assert utl.multi_campaign_label in everything.index
+        aly.flag_errant_metrics()
+        low = [x for x in aly.analysis_dict
+               if x[aly.analysis_dict_param_col] == vmc.cost]
+        assert not low, low
+
     def test_vendor_lists_take_blank_translations(self):
         assert dct.DictTranslationConfig().write(pd.DataFrame({
             dctc.DICT_COL_NAME: [dctc.VEN] * 2,
@@ -9427,6 +10029,197 @@ def _proposals(matrix, *lists):
     check = az.CheckAutoDictOrder(az.Analyze(matrix=matrix))
     return [x['change_auto_order'] for x in check.do_analysis_on_data_source(
         matrix.get_data_source(_SNAP), [], *lists)]
+
+
+def _split_by_order(self, df):
+    """A stand-in for a card's dictionary: its vendor and campaign read
+    from each full placement name by the card's order."""
+    order = self.p[vmc.autodicord]
+    parts = df[dctc.FPN].str.split('_')
+    for col in (dctc.VEN, dctc.CAM):
+        df[col] = parts.str[order.index(col)]
+    return df
+
+
+@pytest.mark.usefixtures('in_tmp')
+class TestReachRowsWhenProcessed:
+    """A card's reach rows are named and weeded as the card is
+    processed, where its names are the ones its dictionary splits."""
+
+    REACH = 'Reach - no_date - campaign_report'
+    DAILY = 'Reach - vendor_report'
+    ORDER = 'mpMisc|mpBudget|mpVendor|mpCountry/Region|mpCampaign|mpCreative'
+    NAMES = {'Campaign Name': 'campaign_name', 'Ad Set Name': 'adset_name',
+             'Ad Name': 'ad_name'}
+    ROWS = {'Campaign Name': ['Camp_A', 'Camp_A', 'Camp_A', None, 'Camp_A'],
+            'Ad Set Name': ['PO1_Meta_US_Launch', 'PO1_Meta_CA_Launch', None,
+                            None, None],
+            'Ad Name': ['Video 1', 'Video 1', None, None, None],
+            'Date': ['2026-01-05'] * 5,
+            'Impressions': [5, 6, None, None, None],
+            REACH: [None, None, 40, None, 0],
+            DAILY: [None, None, None, 7, None]}
+
+    @classmethod
+    def _source(cls, rows, key='API_Facebook_A', **cells):
+        """The source of a card placed by ad set, over ``rows`` written
+        as its raw file."""
+        return cls._card_matrix(rows, key, **cells).get_data_source(key)
+
+    @classmethod
+    def _card_matrix(cls, rows, key='API_Facebook_A', **cells):
+        """A matrix holding the card _source reads."""
+        os.makedirs('raw_data', exist_ok=True)
+        pd.DataFrame(rows).to_csv(os.path.join('raw_data', 'rf.csv'),
+                                  index=False)
+        card = {vmc.vendorkey: key, vmc.filename: 'rf.csv', vmc.firstrow: 0,
+                vmc.lastrow: 0, vmc.placement: 'Ad Set Name',
+                vmc.fullplacename: '::Campaign Name|Ad Set Name|Ad Name',
+                vmc.autodicplace: dctc.FPN, vmc.autodicord: cls.ORDER,
+                vmc.date: 'Date', vmc.impressions: 'Impressions',
+                vmc.dropcol: 'ALL'}
+        matrix = _matrix([dict(card, **cells)])
+        matrix.sort_vendor_list()
+        return matrix
+
+    def test_a_source_names_its_reach_rows_after_its_transforms(self):
+        """A transform gives the card's name columns, so only the
+        processed frame holds the names a reach row can read.  A
+        campaign's row carries what its ads share behind the blank that
+        ends its own name, the account's every part they share, and the
+        file is left as it was pulled."""
+        rows = {self.NAMES.get(k, k): v for k, v in self.ROWS.items()}
+        rename = 'RenameCol::' + '::'.join(
+            f'{raw}|{name}' for name, raw in self.NAMES.items())
+        source = self._source(rows, **{vmc.transform: rename})
+        df = source.get_raw_df()
+        assert df['Ad Set Name'].tolist()[2:] == [
+            '_Meta__Launch_Video 1', '_Meta__Launch_', 'nan']
+        assert df[dctc.FPN].tolist()[2:4] == [
+            'CampA__Meta__Launch_Video 1_nan', 'nan__Meta__Launch__nan']
+        raw = source.get_raw_df_before_transform()
+        assert raw['adset_name'].isna().tolist() == [
+            False, False, True, True, True]
+
+    def test_cm360_totals_keep_the_name_their_import_gave(self):
+        """CM360 names its totals as it pulls them, in the sixteen part
+        shape the reporting reads, so its rows are not named again."""
+        source = self._source(self.ROWS, key='API_DCM_A')
+        assert source.get_raw_df()['Ad Set Name'].tolist()[2:] == ['nan'] * 3
+
+    def test_reach_rows_the_card_makes_nothing_of_are_dropped(self):
+        """A report's row processes to a row of zeros unless the card
+        maps its figure or keeps its column, so only those are read on:
+        here the campaign's mapped figure, never the zero beside it or
+        the account's unmapped day, until the card keeps that column."""
+        source = self._source(self.ROWS, **{vmc.reach_p: self.REACH})
+        kept = source.drop_unused_reach(source.get_raw_df())
+        assert kept['Impressions'].fillna(0).tolist() == [5, 6, 0]
+        assert kept[self.REACH].fillna(0).tolist() == [0, 0, 40]
+        source = self._source(self.ROWS, **{
+            vmc.reach_p: self.REACH, vmc.dropcol: f'ALL|{self.DAILY}'})
+        kept = source.drop_unused_reach(source.get_raw_df())
+        assert kept[self.DAILY].fillna(0).tolist() == [0, 0, 0, 7]
+        source = self._source(self.ROWS)
+        assert len(source.drop_unused_reach(source.get_raw_df())) == 2
+        plain = pd.DataFrame({'Impressions': [1]})
+        assert source.drop_unused_reach(plain) is plain
+
+    def test_a_filter_on_the_placement_column_keeps_unnamed_reach_rows(
+            self):
+        """A filter on the placement column runs before reach rows are
+        named, so an exclude keeps them and names them from the
+        placements left; an include keeps only what it names."""
+        source = self._source(self.ROWS, **{
+            vmc.transform: 'FilterCol::Ad Set Name::CA::Exclude'})
+        assert source.get_raw_df()['Ad Set Name'].tolist() == [
+            'PO1_Meta_US_Launch', '_Meta_US_Launch_Video 1',
+            '_Meta__Launch_']
+        source = self._source(self.ROWS, **{
+            vmc.transform: 'FilterCol::Ad Set Name::US'})
+        assert source.get_raw_df()['Ad Set Name'].tolist() == [
+            'PO1_Meta_US_Launch']
+
+    def test_a_combined_blank_stays_blank_for_a_reach_row(self):
+        """Joining two blank columns writes nan_nan, which names nothing;
+        a reach row keeps the blank so it is named after the joins."""
+        source = self._source(self.ROWS, **{
+            vmc.transform: 'CombineColumnsUnderscore::Ad Set Name|Ad Name'})
+        df = source.get_raw_df()
+        assert df['Ad Set Name'].tolist()[:4] == [
+            'PO1_Meta_US_Launch_Video 1', 'PO1_Meta_CA_Launch_Video 1',
+            '_Meta__Launch_Video 1', '_Meta__Launch_']
+
+    def test_zero_filled_reach_columns_keep_the_delivery(self):
+        """Delivery rows with 0 in the reach columns are delivery: they
+        are kept, and the reach row is named from them."""
+        rows = dict(self.ROWS, **{self.REACH: [0, 0, 40, 0, 0],
+                                  self.DAILY: [0, 0, 0, 7, 0]})
+        source = self._source(rows, **{vmc.reach_p: self.REACH})
+        df = source.get_raw_df()
+        assert df['Ad Set Name'].iloc[2] == '_Meta__Launch_Video 1'
+        kept = source.drop_unused_reach(df)
+        assert kept['Impressions'].fillna(0).tolist() == [5, 6, 0]
+
+    def test_a_card_without_reach_reads_no_dictionary(self, monkeypatch):
+        """Only a card with reach rows builds the spec that reads its
+        dictionary."""
+        monkeypatch.setattr(vm.utl, 'card_placement', Mock(
+            side_effect=AssertionError('read a dictionary')))
+        plain = {k: v for k, v in self.ROWS.items()
+                 if k not in (self.REACH, self.DAILY)}
+        assert len(self._source(plain).get_raw_df()) == 5
+
+    def test_the_plan_check_leaves_out_a_loops_reach_rows(
+            self, monkeypatch):
+        """Through the vendor matrix loop the plan check lists the
+        delivery's plan keys and not the label an account's reach row
+        carries."""
+        monkeypatch.setattr(vm.dct.Dict, 'apply_functions', lambda self: None)
+        monkeypatch.setattr(vm.DataSource, 'get_and_merge_dictionary',
+                            _split_by_order)
+        os.makedirs('raw_data', exist_ok=True)
+        rows = dict(self.ROWS)
+        rows['Campaign Name'] = ['Camp_A', 'Camp_B', 'Camp_A', None,
+                                 'Camp_A']
+        rows['Ad Set Name'] = ['PO1_Meta_US_Launch',
+                               'PO2_Meta_US_Pre Order', None, None, None]
+        pd.DataFrame(rows).to_csv(os.path.join('raw_data', 'rf.csv'),
+                                  index=False)
+        card = {vmc.vendorkey: 'API_Facebook_A', vmc.filename: 'rf.csv',
+                vmc.firstrow: 0, vmc.lastrow: 0,
+                vmc.placement: 'Ad Set Name',
+                vmc.fullplacename: '::Campaign Name|Ad Set Name|Ad Name',
+                vmc.autodicplace: dctc.FPN, vmc.autodicord: self.ORDER,
+                vmc.date: 'Date', vmc.impressions: 'Impressions',
+                vmc.dropcol: 'ALL', vmc.reach_p: self.REACH,
+                vmc.reach: self.DAILY}
+        plan = {vmc.vendorkey: vm.plan_key, vmc.filename: 'plan.csv',
+                vmc.firstrow: 0, vmc.lastrow: 0, vmc.placement: dctc.VEN,
+                vmc.fullplacename: f'{dctc.CAM}|{dctc.VEN}',
+                vmc.autodicplace: dctc.FPN, vmc.filenamedict: dctc.PFN,
+                vmc.filenameerror: 'PLANNET_ERROR_REPORT.csv'}
+        matrix = _matrix([card, plan])
+        df = matrix.vm_loop()
+        assert df[dctc.CAM].tolist() == [
+            'Launch', 'Pre Order', 'Launch', utl.multi_campaign_label]
+        error = pd.read_csv(os.path.join(utl.error_path,
+                                         'PLANNET_ERROR_REPORT.csv'))
+        assert sorted(error[dctc.FPN]) == ['Launch_Meta', 'Pre Order_Meta']
+
+    def test_a_processed_card_drops_the_reach_rows_it_makes_nothing_of(
+            self, monkeypatch):
+        """Through a card's processing the rows it makes nothing of are
+        gone before its dictionary sees them."""
+        source = self._source(self.ROWS, **{vmc.reach_p: self.REACH})
+        seen = []
+        monkeypatch.setattr(source, 'get_and_merge_dictionary',
+                            lambda df: seen.append(len(df)) or df)
+        df = source.import_data()
+        assert seen == [3]
+        assert df[vmc.impressions].tolist() == [5, 6, 0]
+        assert df[vmc.reach_p].tolist() == [0, 0, 40]
+        assert self.REACH not in df.columns
 
 
 @pytest.mark.usefixtures('in_tmp')
@@ -9498,6 +10291,17 @@ class TestAutoDictOrder:
         kept = az.CheckAutoDictOrder.trafficked_rows(
             tdf, dctc.FPN, ['Ad Name'])
         assert len(kept) == 2
+
+    def test_a_reach_figure_sets_a_row_aside_whatever_its_name(self):
+        """A reach row may carry every part its ads share, so its
+        figure, not its name, keeps it out of the vote."""
+        tdf = pd.DataFrame({
+            'Ad Name': ['Video', 'Video'],
+            dctc.FPN: ['Camp_PO_Meta_US_Launch_Video'] * 2,
+            'Reach - no_date - adset_report': [None, 5]})
+        kept = az.CheckAutoDictOrder.trafficked_rows(
+            tdf, dctc.FPN, ['Ad Name'])
+        assert kept.index.tolist() == [0]
 
     def test_given_lists_are_never_rebuilt(self, monkeypatch):
         check = az.CheckAutoDictOrder(az.Analyze(

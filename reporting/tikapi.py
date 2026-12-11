@@ -138,7 +138,6 @@ class TikApi(object):
         self.campaign_id = None
         self.campaign_ids = []
         self.campaign_name_filter = []
-        self.placement = utl.placement_spec('ad_name', self.vendor_name)
         self.ad_id_list = []
         self.campaign_id_list = []
         self.config_list = None
@@ -493,9 +492,8 @@ class TikApi(object):
         if report.get('daily'):
             df = df.rename(columns={self.new_date: self.old_date})
             date = ''
-        df = utl.suffix_reach(df, self.reach_metrics, report['suffix'],
-                              self.old_date, date)
-        return utl.name_reach_rows(df, self.placement)
+        return utl.suffix_reach(df, self.reach_metrics, report['suffix'],
+                                self.old_date, date)
 
     def reach_params(self, sd, ed, report):
         """
