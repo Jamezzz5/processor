@@ -15,7 +15,8 @@ config_path = utl.config_path
 class RsApi(object):
     api_field_options = (
         ('Display', 'Display groups and fields'),
-        ('DateTriggered', 'Group by the trigger date, not the click date'))
+        ('DateTriggered', 'Group by the trigger date, not the click date'),
+        ('Unattributed', 'Include conversions with no ad to credit'))
     games_url = 'https://api.marketing.gamesight.io/games'
     games_version = '1.1.0'
     stats_url = 'https://api.marketing.gamesight.io/stats'
@@ -46,6 +47,7 @@ class RsApi(object):
     display_nested_cols = ['network_reported_performance', 'goals']
     display_fields.extend(display_nested_cols)
     default_config_file_name = 'rsapi.json'
+    max_attempts = 10
 
     def __init__(self):
         self.config = None
@@ -67,26 +69,32 @@ class RsApi(object):
         logging.info('Loading RS config file: {}'.format(config))
         self.config_file = os.path.join(config_path, config)
         self.load_config()
-        if not self.check_config():
-            return False
-        self.set_headers(self.games_version)
-        return True
+        return bool(self.check_config())
 
     def load_config(self):
         try:
             with open(self.config_file, 'r') as f:
-                self.config = json.load(f)
+                config = json.load(f)
         except IOError:
             logging.error('{} not found.  Aborting.'.format(self.config_file))
             sys.exit(0)
-        self.api_key = self.config.get('api_key')
-        self.game_name = self.config.get('game_name')
+        self.load_config_dict(config)
+
+    def load_config_dict(self, config):
+        """Load the key and game from a dict in rsapi.json shape, as the
+        app's credential vault holds it; a ``game_id`` spares the lookup.
+        """
+        self.config = config
+        self.api_key = config.get('api_key')
+        self.game_name = config.get('game_name')
+        self.game_id = config.get('game_id') or None
         self.config_list = [('api_key', self.api_key),
                             ('game_name', self.game_name)]
-        if 'campaign_filter' in self.config:
-            self.campaign_filter = self.config['campaign_filter']
-        if 'domain' in self.config and self.config['domain']:
-            self.stats_url = self.config['domain']
+        self.campaign_filter = config.get('campaign_filter',
+                                          self.campaign_filter)
+        if config.get('domain'):
+            self.stats_url = config['domain']
+        self.set_headers(self.games_version)
 
     def check_config(self):
         return utl.check_blank_config(
@@ -99,18 +107,35 @@ class RsApi(object):
                         'X-Api-Version': version}
         return self.headers
 
-    def get_id(self):
-        r = requests.get(self.games_url, headers=self.headers,
+    def list_games(self):
+        """The games this key can see, each with its ``id`` and ``name``.
+
+        :returns: the list, or None when Gamesight refuses the key or
+            answers without one
+        """
+        r = requests.get(self.games_url,
+                         headers=self.set_headers(self.games_version),
                          timeout=utl.REQUEST_TIMEOUT)
-        response = r.json()
-        if 'games' in response:
-            self.game_id = [x['id'] for x in response['games']
-                            if x['name'].lower() == self.game_name.lower()]
-        if len(self.game_id) > 0:
-            self.game_id = int(self.game_id[0])
-        else:
-            logging.warning('Game ID not in response: {}'.format(response))
-        return
+        try:
+            response = r.json()
+        except ValueError:
+            response = None
+        games = response.get('games') if isinstance(response, dict) else None
+        if games is None:
+            logging.warning('Game list not in response: {}'.format(response))
+        return games
+
+    def get_id(self):
+        if self.game_id:
+            return
+        game_name = str(self.game_name or '').lower()
+        game_ids = [x['id'] for x in self.list_games() or []
+                    if str(x.get('name', '')).lower() == game_name]
+        if not game_ids:
+            logging.warning('Game ID not found for {}.'.format(
+                self.game_name))
+            return
+        self.game_id = int(game_ids[0])
 
     def date_check(self, sd, ed):
         sd, ed = self.get_data_default_check(sd, ed)
@@ -131,24 +156,23 @@ class RsApi(object):
         return sd, ed
 
     def get_request_data(self, sd, ed, fields):
-        r_data = {'groups': self.def_groups,
-                  'fields': self.def_fields,
+        fields = fields or []
+        r_data = {'groups': list(self.def_groups),
+                  'fields': list(self.def_fields),
                   'game_id': self.game_id,
                   'filters': {'start_date': sd,
-                              'end_date': ed,
-                              'include_unattributed':  False}}
-        if fields:
-            for field in fields:
-                if field == 'Display':
-                    r_data['groups'] = self.display_groups
-                    r_data['fields'] = self.display_fields
-                if field == 'DateTriggered':
-                    group = [x for x in self.def_groups if
-                             x not in self.date_click] + self.date_trigger
-                    r_data['groups'] = group
-                    r_data['filters'] = {'start_triggered_at_date': sd,
-                                         'end_triggered_at_date': ed,
-                                         'include_unattributed': False}
+                              'end_date': ed}}
+        for field in fields:
+            if field == 'Display':
+                r_data['groups'] = list(self.display_groups)
+                r_data['fields'] = list(self.display_fields)
+            if field == 'DateTriggered':
+                group = [x for x in self.def_groups if
+                         x not in self.date_click] + self.date_trigger
+                r_data['groups'] = group
+                r_data['filters'] = {'start_triggered_at_date': sd,
+                                     'end_triggered_at_date': ed}
+        r_data['filters']['include_unattributed'] = 'Unattributed' in fields
         return r_data
 
     def get_data(self, sd=None, ed=None, fields=None):
@@ -189,10 +213,14 @@ class RsApi(object):
                                       headers=headers)
         except requests.exceptions.SSLError as e:
             logging.warning('Warning SSLError as follows {}'.format(e))
+            attempt += 1
+            if attempt > self.max_attempts:
+                logging.warning('SSL errors persisted.  Aborting.')
+                sys.exit(0)
             time.sleep(30)
-            self.r = self.make_request(url=url, method=method, body=body,
-                                       params=params, attempt=attempt,
-                                       json_response=json_response)
+            return self.make_request(url=url, method=method, body=body,
+                                     params=params, attempt=attempt,
+                                     json_response=json_response)
         if json_response:
             try:
                 self.r.json()
@@ -201,7 +229,7 @@ class RsApi(object):
                     'Request error.  Retrying {}'.format(self.r.text))
                 time.sleep(30)
                 attempt += 1
-                if attempt > 10:
+                if attempt > self.max_attempts:
                     self.request_error()
                 self.r = self.make_request(url=url, method=method, body=body,
                                            params=params, attempt=attempt,
@@ -235,18 +263,16 @@ class RsApi(object):
                             'Response: {}'.format(self.r.text))
             sys.exit(0)
         df = pd.DataFrame(json_data)
-        if fields:
-            for field in fields:
-                if field == 'Display':
-                    self.nested_cols.insert(0, 'network_reported_performance')
-        for col in self.nested_cols:
+        nested_cols = (self.display_nested_cols
+                       if fields and 'Display' in fields else self.nested_cols)
+        for col in nested_cols:
             n_df = self.flatten_nested_cols(df, col)
             for n_col in n_df.columns:
                 n2_df = self.flatten_nested_cols(n_df, n_col)
                 for n2_col in n2_df.columns:
                     n3_df = self.flatten_nested_cols(n2_df, n2_col)
                     df = df.join(n3_df)
-        df = utl.col_removal(df, 'Redshell', self.nested_cols)
+        df = utl.col_removal(df, 'Redshell', nested_cols)
         return df
 
     @staticmethod

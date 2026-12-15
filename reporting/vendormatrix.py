@@ -1055,10 +1055,13 @@ class DataSource(object):
             self.set_in_vendormatrix(vm_rule[col], new_rule[col], matrix)
         return matrix
 
-    def get_raw_df_before_transform(self, nrows=None):
+    def get_raw_df_before_transform(self, nrows=None, dtype=None):
+        """The card's file with only its banner and total rows trimmed;
+        ``dtype=str`` returns the cells as the file wrote them."""
         if vmc.filename not in self.p:
             return pd.DataFrame()
-        df = utl.import_read_csv(self.p[vmc.filename], nrows=nrows)
+        df = utl.import_read_csv(self.p[vmc.filename], nrows=nrows,
+                                 dtype=dtype)
         if df is None or df.empty:
             return df
         df = utl.add_header(df, self.p[vmc.header], self.p[vmc.firstrow])
