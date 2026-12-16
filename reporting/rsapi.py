@@ -16,7 +16,10 @@ class RsApi(object):
     api_field_options = (
         ('Display', 'Display groups and fields'),
         ('DateTriggered', 'Group by the trigger date, not the click date'),
-        ('Unattributed', 'Include conversions with no ad to credit'))
+        ('Unattributed', 'Include conversions with no ad to credit'),
+        ('ExportNames', "Name columns as Gamesight's CSV export does"))
+    export_measures = {'count': 'Count', 'unique_users': 'Unique Users',
+                       'goal_revenue_amount': 'Goal Revenue Amount'}
     games_url = 'https://api.marketing.gamesight.io/games'
     games_version = '1.1.0'
     stats_url = 'https://api.marketing.gamesight.io/stats'
@@ -245,6 +248,8 @@ class RsApi(object):
                 self.df = self.data_to_df(fields)
                 if self.campaign_filter:
                     self.filter_df_on_campaign()
+                if fields and 'ExportNames' in fields:
+                    self.df = self.export_names(self.df)
                 logging.info('Data successfully retrieved returning dataframe.')
                 return
             elif self.r.status_code == 500:
@@ -274,6 +279,38 @@ class RsApi(object):
                     df = df.join(n3_df)
         df = utl.col_removal(df, 'Redshell', nested_cols)
         return df
+
+    def goal_parts(self, col):
+        parts = str(col).split(' - ')
+        if len(parts) != 4 or parts[0] != self.nested_cols[0]:
+            return '', '', ''
+        return tuple(parts[1:])
+
+    def goal_names(self, df):
+        names = {}
+        for col in df.columns:
+            goal, kind, measure = self.goal_parts(col)
+            if (kind, measure) == ('standard', 'name'):
+                names[goal] = next(iter(df[col].dropna().astype(str)), goal)
+        return names
+
+    def export_name(self, col, goals):
+        goal, kind, measure = self.goal_parts(col)
+        if not goal:
+            return str(col).replace('_', ' ').title()
+        if kind != 'standard':
+            return col
+        if measure == 'name':
+            return None
+        if measure not in self.export_measures:
+            return col
+        return '{} {}'.format(goals[goal], self.export_measures[measure])
+
+    def export_names(self, df):
+        goals = self.goal_names(df)
+        names = {x: self.export_name(x, goals) for x in df.columns}
+        df = df.drop(columns=[x for x in names if names[x] is None])
+        return df.rename(columns=names)
 
     @staticmethod
     def flatten_nested_cols(df, col):
