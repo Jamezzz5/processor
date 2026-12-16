@@ -53,17 +53,11 @@ def api_key_of(vk):
     return parts[1] if len(parts) > 1 else ''
 
 
-def reach_figures(df, reach_cols):
-    """``df``'s reach columns as numbers, blank where a row has none."""
-    present = [x for x in reach_cols or [] if x in df.columns]
-    return df[present].apply(pd.to_numeric, errors='coerce')
-
-
 def unreplaced_reach(old, new, reach_cols):
     """The reach rows of ``old`` for a report ``new`` has no figure in, such
     as the whole range row a platform's reach cap skipped."""
-    old_figures = reach_figures(old, reach_cols)
-    new_figures = reach_figures(new, reach_cols)
+    old_figures = utl.reach_figures(old, reach_cols)
+    new_figures = utl.reach_figures(new, reach_cols)
     filled = [x for x in new_figures if new_figures[x].notna().any()]
     replaced = old_figures.reindex(columns=filled).notna().any(axis=1)
     return old.loc[old_figures.notna().any(axis=1) & ~replaced]
@@ -191,8 +185,8 @@ class ImportHandler(object):
         api_df = self.merge_df_cleaning(api_df, first_row, last_row,
                                         date_col, pd.NaT, pd.NaT)
         df = kept_old_rows(df, api_df, kept_rows)
-        old_reach = reach_figures(df, reach_cols).notna().any(axis=1)
-        new_reach = reach_figures(api_df, reach_cols).notna().any(axis=1)
+        old_reach = utl.reach_figures(df, reach_cols).notna().any(axis=1)
+        new_reach = utl.reach_figures(api_df, reach_cols).notna().any(axis=1)
         cutoff = end_date - dt.timedelta(days=float(api_merge))
         frames = [
             utl.date_removal(df.loc[~old_reach], date_col[0], pd.NaT, cutoff),
@@ -286,7 +280,6 @@ class ImportHandler(object):
                 logging.warning('Skipped {}'.format(vk))
                 step.status = 'skipped'
                 return
-            utl.set_card_placement(api_class, params)
             start_check = self.date_check(params[vmc.startdate])
             end_check = self.date_check(params[vmc.enddate])
             if params[vmc.apifields] == ['nan']:

@@ -181,8 +181,6 @@ class AwApi(object):
         self.access_token = None
         self.login_customer_id = ''
         self.rb = AwApiReportBuilder()
-        self.placement = utl.placement_spec(self.rb.ad.display_name,
-                                            self.vendor_name)
 
     def input_config(self, config):
         if str(config) == 'nan':
@@ -531,24 +529,22 @@ class AwApi(object):
         Names a reach report's measures apart from the other report's,
         dates a whole range row to the end of its range so each run's row
         replaces the last and the export reads the day the range ended,
-        gives the rows the card's placement, and drops a campaign type
-        without the metrics (Search, Shopping), which comes back with
-        both blank.
+        and drops a campaign type without the metrics (Search,
+        Shopping), which comes back with both blank.
 
         :param df: The reach report's rows
         :param suffix: Column suffix naming the report
         :param date: Day to date every row to, None to keep the row's own
-        :return: The rows renamed, dated and placed
+        :return: The rows renamed and dated
         """
         metrics = [x.display_name for x in self.rb.reach_metrics
                    if x.display_name in df.columns]
         if not metrics:
             return pd.DataFrame()
         df = df.dropna(subset=metrics, how='all').reset_index(drop=True)
-        df = utl.suffix_reach(
+        return utl.suffix_reach(
             df, metrics, suffix, self.rb.date.display_name,
             date.strftime('%Y-%m-%d') if date is not None else '')
-        return utl.name_reach_rows(df, self.placement)
 
     def get_report_url(self):
         cid = self.client_customer_id.replace('-', '')
