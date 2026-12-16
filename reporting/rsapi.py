@@ -281,16 +281,12 @@ class RsApi(object):
         return df
 
     def goal_parts(self, col):
-        """``(id, attribution, measure)`` of a flattened goal column, blanks
-        for any other."""
         parts = str(col).split(' - ')
         if len(parts) != 4 or parts[0] != self.nested_cols[0]:
             return '', '', ''
         return tuple(parts[1:])
 
     def goal_names(self, df):
-        """``{goal id: name}`` from the standard name columns; a goal that
-        never fired keeps its id, as the API names it only where it fired."""
         names = {}
         for col in df.columns:
             goal, kind, measure = self.goal_parts(col)
@@ -299,8 +295,6 @@ class RsApi(object):
         return names
 
     def export_name(self, col, goals):
-        """``col`` as Gamesight's CSV export heads it, None for a goal's
-        name column; assists and contributions keep their API names."""
         goal, kind, measure = self.goal_parts(col)
         if not goal:
             return str(col).replace('_', ' ').title()
@@ -313,8 +307,6 @@ class RsApi(object):
         return '{} {}'.format(goals[goal], self.export_measures[measure])
 
     def export_names(self, df):
-        """A pull under the headers of Gamesight's CSV export, so a card
-        mapped to an uploaded export reads the API's file unchanged."""
         goals = self.goal_names(df)
         names = {x: self.export_name(x, goals) for x in df.columns}
         df = df.drop(columns=[x for x in names if names[x] is None])
