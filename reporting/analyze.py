@@ -303,11 +303,11 @@ class Analyze(object):
         df = vm.full_placement_creation(df, None, dctc.FPN, plan_names)
         df = df[df[dctc.FPN].isin(edf[dctc.FPN].values)]
         df = utl.col_removal(df, None, [dctc.FPN])
-        for col in df.columns:
-            df[col] = "'" + df[col] + "'"
         df = df.dropna()
         df = df[~df.astype(str).apply(
             lambda row: row.str.lower().eq('nan')).any(axis=1)]
+        for col in df.columns:
+            df[col] = "'" + df[col] + "'"
         undefined_msg = 'Missing planned spends have the following keys:'
         self.format_log_msg_with_df(undefined_msg, df)
         self.add_to_analysis_dict(key_col=self.unknown_col,

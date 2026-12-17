@@ -5382,6 +5382,38 @@ class TestAnalyze:
         tdf = cfs.fix_analysis(df, write=False)
         assert tdf.empty
 
+    def test_check_plan_error_drops_nan_plan_names(self, tmp_path_factory):
+        """The nan check ran after the values were quoted, so 'nan' plan
+        names survived into the missing planned spends report although
+        the check is written to drop them."""
+        error_file = os.path.join(
+            str(tmp_path_factory.mktemp(utl.error_path)),
+            'PLANNET_ERROR_REPORT.csv')
+        edf = pd.DataFrame({
+            dctc.FPN: ['p1_Duke', 'p2_Duke', 'p3_US', 'nan_Duke',
+                       'Ven1_US']})
+        edf.to_csv(error_file, index=False)
+        pn_1, pn_2 = 'Plan Name 1', 'Plan Name 2'
+        df = pd.DataFrame({
+            dctc.PFPN: ['p1_Duke', 'p2_Duke', 'p3_US'],
+            pn_1: [float('nan'), 'nan', 'Ven1'],
+            pn_2: ['Duke', 'Duke', 'US'],
+            vmc.vendorkey: ['API_A', 'API_B', 'API_B']})
+        matrix = Mock()
+        matrix.vendor_set.return_value = {
+            vmc.fullplacename: [pn_1, pn_2],
+            vmc.filenameerror: error_file}
+        analyze = az.Analyze(matrix=matrix)
+        assert analyze.check_plan_error(df)
+        entry = analyze.analysis_dict[-1]
+        assert entry[az.Analyze.analysis_dict_key_col] == \
+            az.Analyze.unknown_col
+        assert entry[az.Analyze.analysis_dict_msg_col] == \
+            'Missing planned spends have the following keys:'
+        assert entry[az.Analyze.analysis_dict_data_col] == {
+            pn_1: {2: "'Ven1'"}, pn_2: {2: "'US'"},
+            vmc.vendorkey: {2: "'API_B'"}}
+
     @pytest.fixture
     def test_vm(self):
         vm_dict = {
