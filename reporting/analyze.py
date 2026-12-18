@@ -5,7 +5,6 @@ import time
 import functools
 
 import yaml
-import nltk
 import random
 import shutil
 import logging
@@ -23,7 +22,6 @@ import reporting.vmcolumns as vmc
 import reporting.dictionary as dct
 import reporting.vendormatrix as vm
 import reporting.dictcolumns as dctc
-from nltk.corpus.reader.wordnet import WordNetCorpusReader
 from .ali.search import AliSearch
 from .ali import ticket_intent as ali_tic
 from .ali import codebase as ali_code
@@ -3524,24 +3522,31 @@ class Intent(object):
         }
 
 
+def _nltk():
+    """nltk, imported on first use rather than at the top: with the
+    sklearn it pulls in it is most of a second of every process's boot
+    (web, worker, test server), and only lemmatising and the stop word
+    list read it."""
+    import nltk
+    return nltk
+
+
 def _corpus_root(name):
     """The nltk corpus ``name`` in either shape the downloader leaves
     it in, or None when it is not on disk."""
     for path in ('corpora/{}'.format(name),
                  'corpora/{}.zip/{}/'.format(name, name)):
         try:
-            return nltk.data.find(path)
+            return _nltk().data.find(path)
         except LookupError:
             continue
     return None
 
 
-class _LemmaWordNet(WordNetCorpusReader):
-    """WordNet for lemmatising alone: it skips the 3.0-to-3.0 sense map
+def _skip_sense_map(self, version='wordnet'):
+    """WordNet for lemmatising alone skips the 3.0-to-3.0 sense map
     nltk builds on load, which only multilingual lookups read."""
-
-    def map_wn(self, version='wordnet'):
-        return None
+    return None
 
 
 @functools.cache
@@ -3549,9 +3554,12 @@ def _wordnet():
     root = _corpus_root('wordnet')
     if root is None:
         raise LookupError('nltk corpus wordnet is not installed')
+    reader = _nltk().corpus.reader.wordnet.WordNetCorpusReader
+    lemma_reader = type('_LemmaWordNet', (reader,),
+                        {'map_wn': _skip_sense_map})
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        return _LemmaWordNet(root, None)
+        return lemma_reader(root, None)
 
 
 @functools.lru_cache(maxsize=65536)
@@ -4699,7 +4707,7 @@ class AliChat(object):
         """
         if AliChat._nltk_corpus_present(name):
             return True
-        nltk.download(name, quiet=True)
+        _nltk().download(name, quiet=True)
         if AliChat._nltk_corpus_present(name):
             return True
         logging.error(
@@ -4714,7 +4722,7 @@ class AliChat(object):
             return AliChat._STOP_WORDS_CACHE
         ready = AliChat._ensure_nltk_corpus('stopwords')
         ready = AliChat._ensure_nltk_corpus('wordnet') and ready
-        stop_words = list(nltk.corpus.stopwords.words('english'))
+        stop_words = list(_nltk().corpus.stopwords.words('english'))
         if ready:
             AliChat._STOP_WORDS_CACHE = stop_words
         return stop_words
