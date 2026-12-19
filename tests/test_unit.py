@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 import requests
 import datetime as dt
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 import urllib3.exceptions as url_ex
 from PIL import Image, ImageDraw
 import selenium.common.exceptions as ex
@@ -6162,6 +6162,42 @@ class TestAliChat:
         assert deltas == [{'type': 'response', 'delta': 'hi'},
                           {'type': 'finish', 'delta': 'stop'}]
         assert 'unparseable' not in caplog.text
+
+    def test_stream_parser_raises_past_deadline(self):
+        """Bytes still arriving after the wall-clock deadline raise
+        the budget error — the read inactivity timeout cannot catch
+        a server that keeps the stream alive with pings."""
+        lines = ['data: {"choices": [{"delta": {"content": "hi"}}]}']
+        resp = Mock()
+        resp.iter_lines.return_value = iter(lines)
+        with pytest.raises(az.AliChat.LLMStreamBudgetError):
+            list(az.AliChat._parse_llm_stream_lines(
+                resp, deadline=time.monotonic()))
+
+    def test_llm_request_generator_budget_yields_sentinel(
+            self, monkeypatch, caplog):
+        """An exhausted LLM_STREAM_BUDGET ends the stream with the
+        terminal error sentinel — partial deltas kept, no retry, no
+        raise — instead of running into the RQ job timeout."""
+        monkeypatch.setenv('LLM_STREAM_BUDGET', '0')
+        lines = ['data: {"choices": [{"delta": {"content": "hi"}}]}',
+                 'data: [DONE]']
+        resp = Mock()
+        resp.iter_lines.return_value = iter(lines)
+        cm = MagicMock()
+        cm.__enter__.return_value = resp
+        cm.__exit__.return_value = False
+        post = Mock(return_value=cm)
+        monkeypatch.setattr(az.requests, 'post', post)
+        chat = az.AliChat()
+        with caplog.at_level(logging.WARNING):
+            deltas = list(chat.llm_request_generator(
+                {'model': 'm', 'stream': True}))
+        assert len(deltas) == 1
+        assert deltas[0]['type'] == 'error'
+        assert 'LLMStreamBudgetError' in deltas[0]['delta']
+        assert 'LLM stream failed' in caplog.text
+        assert post.call_count == 1
 
     def test_get_openai_response(self, monkeypatch):
         reply = Mock(json=Mock(return_value={'choices': [{'text': ' hi '}]}))
