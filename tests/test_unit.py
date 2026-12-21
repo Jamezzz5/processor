@@ -4228,20 +4228,34 @@ class TestAccountListing:
             lambda url, method, headers=None: self.response({'code': 'NO'}))
         assert api.request_profiles(api.eu_url) == []
 
-    def test_red_request_ad_accounts_feeds_the_username_match(
-            self, monkeypatch):
-        api = redapi.RedApi()
-        api.username = 'Liquid'
-        rows = [{'id': 't2_other', 'name': 'other',
-                 'time_zone_id': 'America/New_York'},
-                {'id': 't2_a', 'name': 'liquid', 'time_zone_id': 'UTC'}]
-        timeouts = []
+    @staticmethod
+    def reddit_pages(monkeypatch, pages):
+        """Serves ``pages`` (url to body and status) as Reddit and
+        records each request's url and params."""
+        calls = []
         monkeypatch.setattr(
             redapi.requests, 'get',
-            lambda url, headers=None, timeout=None: (
-                timeouts.append(timeout) or self.response({'data': rows})))
-        assert api.request_ad_accounts('b1') == rows
-        assert timeouts == [redapi.utl.REQUEST_TIMEOUT]
+            lambda url, headers=None, params=None, timeout=None: (
+                calls.append((url, params, timeout)) or
+                TestAccountListing.response(*pages.get(url, ({}, 404)))))
+        return calls
+
+    def test_red_request_ad_accounts_reads_every_page(self, monkeypatch):
+        """An account past the first page of a business's list is found,
+        the page size asked for once and the cursor followed after."""
+        api = redapi.RedApi()
+        api.headers = {'Authorization': 'Bearer t'}
+        api.username = 'Liquid'
+        url = '{}businesses/b1/ad_accounts'.format(api.base_api_url)
+        first = [{'id': 't2_other', 'name': 'other',
+                  'time_zone_id': 'America/New_York'}]
+        second = [{'id': 't2_a', 'name': 'liquid', 'time_zone_id': 'UTC'}]
+        calls = self.reddit_pages(monkeypatch, {
+            url: ({'data': first, 'pagination': {'next_url': 'page2'}}, 200),
+            'page2': ({'data': second, 'pagination': {}}, 200)})
+        assert api.request_ad_accounts('b1') == first + second
+        assert calls == [(url, {'page.size': 100}, redapi.utl.REQUEST_TIMEOUT),
+                         ('page2', None, redapi.utl.REQUEST_TIMEOUT)]
         assert api.get_ad_accounts_by_business(['b1']) == 't2_a'
         assert api.time_zone_id == 'UTC'
         api.username = 'T2_A'
@@ -4249,6 +4263,38 @@ class TestAccountListing:
         api.username = 'nobody'
         assert api.get_ad_accounts_by_business(['b1']) == ''
         assert api.time_zone_id == 'UTC'
+
+    def test_red_account_shared_from_another_business_is_read_by_id(
+            self, monkeypatch, caplog):
+        """An account shared into the login's business is in no business
+        list, so an a2_ id is read directly; a name, or an id the login
+        cannot open, still searches the businesses."""
+        api = redapi.RedApi()
+        api.headers = {'Authorization': 'Bearer t'}
+        base = api.base_api_url
+        listed = {'id': 'a2_listed', 'name': 'Listed', 'time_zone_id': 'UTC'}
+        calls = self.reddit_pages(monkeypatch, {
+            base + 'ad_accounts/a2_shared': (
+                {'data': {'id': 'a2_shared',
+                          'time_zone_id': 'America/Chicago'}}, 200),
+            api.business_url: ({'data': [{'id': 'b1'}]}, 200),
+            base + 'businesses/b1/ad_accounts': ({'data': [listed]}, 200)})
+        api.username = ' A2_Shared '
+        assert api.get_account_id() == 'a2_shared'
+        assert api.time_zone_id == 'America/Chicago'
+        assert [c[0] for c in calls] == [base + 'ad_accounts/a2_shared']
+        api.username = 'a2_listed'
+        assert api.get_account_id() == 'a2_listed'
+        assert api.time_zone_id == 'UTC'
+        del calls[:]
+        api.username = 'Listed'
+        assert api.get_account_id() == 'a2_listed'
+        assert [c[0] for c in calls] == [
+            api.business_url, base + 'businesses/b1/ad_accounts']
+        api.username = 'a2_gone'
+        with caplog.at_level(logging.WARNING):
+            assert api.pull_account_id() == ''
+        assert 'Reddit ad account a2_gone was not found' in caplog.text
 
 
 class TestRsApi:
