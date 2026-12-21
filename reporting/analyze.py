@@ -2736,6 +2736,11 @@ class GetDailyDelivery(AnalyzeBase):
         if pdf.empty:
             logging.warning('Plan net empty cannot get daily delivery.')
             return daily_dfs
+        missing = [x for x in pdf_cols if x not in pdf.columns]
+        if missing:
+            logging.warning('Plan net missing columns: '
+                            '{}'.format(missing))
+            return daily_dfs
         pdf = pdf[pdf_cols]
         groups = plan_names + [vmc.date]
         metrics = [cal.NCF]
