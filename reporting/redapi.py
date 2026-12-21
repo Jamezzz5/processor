@@ -48,6 +48,9 @@ class RedApi(object):
     version = '3'
     base_api_url = 'https://ads-api.reddit.com/api/v{}/'.format(version)
     business_url = '{}me/businesses'.format(base_api_url)
+    account_prefix = 'a2_'
+    list_page_size = 100
+    max_list_pages = 100
     spend_col = 'spend'
     cols = {
         'clicks': 'Clicks',
@@ -682,48 +685,16 @@ class RedApi(object):
             return False
         return r.status_code == 200
 
-    def get_all_business_ids(self):
+    def request_page(self, url, params=None):
         """
-        Get request to business url to retrieve list of business ids
+        Gets one page of a list, retried while Reddit answers without data
 
-        :return: business ids as a list
+        :param url: The list url, or the next_url of the page before
+        :param params: Query params; a next_url already carries its own
+        :return: The page as a dict, or None when no page came back
         """
-        business_ids = []
-        if not self.headers:
-            self.get_access_token()
-        url = self.business_url
-        errors = 0
-        for x in range(100):
-            r = requests.get(url, headers=self.headers,
-                             timeout=utl.REQUEST_TIMEOUT)
-            if r.status_code == 200:
-                if 'data' in r.json():
-                    new_business_ids = [x['id'] for x in r.json()['data']]
-                    business_ids.extend(new_business_ids)
-                    url = r.json()['pagination']['next_url']
-                    if not url:
-                        break
-                else:
-                    logging.warning('Data not in response: {}'.format(r.json()))
-                    errors += 1
-                    if errors > 10:
-                        break
-                    time.sleep(5)
-        return business_ids
-
-    def request_ad_accounts(self, business_id):
-        """
-        Lists one business's ad accounts, retried while Reddit answers
-        without data
-
-        :param business_id: Business id to list
-        :return: list of ad account dicts, empty when the business never
-            answered
-        """
-        url = '{}businesses/{}/ad_accounts'.format(
-            self.base_api_url, business_id)
         for x in range(20):
-            r = requests.get(url, headers=self.headers,
+            r = requests.get(url, headers=self.headers, params=params,
                              timeout=utl.REQUEST_TIMEOUT)
             try:
                 resp = r.json()
@@ -732,11 +703,71 @@ class RedApi(object):
                 time.sleep(1)
                 continue
             if 'data' in resp:
-                return resp['data']
+                return resp
             logging.warning('Data not in response: {}'.format(resp))
             time.sleep(5)
-        logging.warning('Could not get business {}'.format(business_id))
-        return []
+        return None
+
+    def request_list(self, url):
+        """
+        Gets every row of a list, following each page's next_url
+
+        :param url: The list url
+        :return: The rows of every page that came back
+        """
+        rows = []
+        params = {'page.size': self.list_page_size}
+        for x in range(self.max_list_pages):
+            resp = self.request_page(url, params)
+            if resp is None:
+                logging.warning('Could not get {}'.format(url))
+                break
+            rows.extend(resp['data'])
+            url = (resp.get('pagination') or {}).get('next_url')
+            params = None
+            if not url:
+                break
+        return rows
+
+    def get_all_business_ids(self):
+        """
+        Get request to business url to retrieve list of business ids
+
+        :return: business ids as a list
+        """
+        if not self.headers:
+            self.get_access_token()
+        return [x['id'] for x in self.request_list(self.business_url)]
+
+    def request_ad_accounts(self, business_id):
+        """
+        Lists the ad accounts a business owns; one shared with it by
+        another business is not among them
+
+        :param business_id: Business id to list
+        :return: list of ad account dicts, empty when the business never
+            answered
+        """
+        return self.request_list('{}businesses/{}/ad_accounts'.format(
+            self.base_api_url, business_id))
+
+    def request_ad_account(self, account_id):
+        """
+        Reads one ad account by id, which also finds an account shared
+        with the login's business from another business
+
+        :param account_id: The a2_ ad account id
+        :return: The ad account dict, empty when the login cannot read it
+        """
+        url = '{}ad_accounts/{}'.format(self.base_api_url, account_id)
+        r = requests.get(url, headers=self.headers,
+                         timeout=utl.REQUEST_TIMEOUT)
+        if r.status_code != 200:
+            return {}
+        try:
+            return (r.json() or {}).get('data') or {}
+        except ValueError:
+            return {}
 
     def get_ad_accounts_by_business(self, business_ids):
         """
@@ -1062,12 +1093,35 @@ class RedApi(object):
 
     def get_account_id(self):
         """
-        Gets all business ids and tries to find correct account_id
+        Finds the ad account the username names: an a2_ id is read
+        directly, else every business's accounts are matched by id or name
 
-        :return: account_id that matches self.username
+        :return: account_id that matches self.username, or blank
         """
+        if not self.headers:
+            self.get_access_token()
+        username = self.username.strip().lower()
+        if username.startswith(self.account_prefix):
+            account = self.request_ad_account(username)
+            if account.get('id'):
+                self.time_zone_id = account.get(
+                    'time_zone_id', self.time_zone_id)
+                return account['id']
         business_ids = self.get_all_business_ids()
-        account_id = self.get_ad_accounts_by_business(business_ids)
+        return self.get_ad_accounts_by_business(business_ids)
+
+    def pull_account_id(self):
+        """
+        The account id a pull reads, logging why the pull is empty without it
+
+        :return: account_id that matches self.username, or blank
+        """
+        account_id = self.get_account_id()
+        if not account_id:
+            logging.warning(
+                'Reddit ad account {} was not found: this login cannot '
+                'open it and none of its businesses list it.'.format(
+                    self.username))
         return account_id
 
     def get_data_api(self, sd, ed, fields=None):
@@ -1081,7 +1135,7 @@ class RedApi(object):
         :return: df The dataframe of data from the platform
         """
         df = pd.DataFrame()
-        account_id = self.get_account_id()
+        account_id = self.pull_account_id()
         if not account_id:
             return df
         events = self.get_custom_events(account_id)
@@ -1185,7 +1239,7 @@ class RedApi(object):
         if not utl.pull_reach(fields):
             return pd.DataFrame()
         sd, ed = self.get_data_default_check(sd, ed, fields)
-        account_id = self.get_account_id()
+        account_id = self.pull_account_id()
         if not account_id:
             return pd.DataFrame()
         df = self.request_reach(account_id, sd, ed)
