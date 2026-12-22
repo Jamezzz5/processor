@@ -51,6 +51,7 @@ class TikApi(object):
                'checkout': 'checkout',
                'view_content': 'view_content',
                'web_event_add_to_cart': 'website_add_to_cart',
+               'total_landing_page_view': 'total_landing_page_view',
                'engagements': 'Clicks (all)',
                'offline_add_to_cart_events': 'Adds to cart (offline)',
                'offline_add_to_wishlist_events': 'Adds to wishlist (offline)',
