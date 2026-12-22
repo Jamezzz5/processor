@@ -3677,7 +3677,6 @@ class AliChat(object):
         self.llm_model = llm_model
         self.llm_instructions = llm_instructions
         self.previous_messages = previous_messages if previous_messages else []
-        self.stop_words = self.get_stop_words()
         self.config = self.load_config(self.config_name, self.config_path)
         self.intent = Intent()
         self.call_llm = False
@@ -3685,6 +3684,13 @@ class AliChat(object):
         self.transformer = transformer
         self.transformer_dict = transformer_dict or {}
         self.write_authority = write_authority
+
+    @functools.cached_property
+    def stop_words(self):
+        """The English stop words, read when a message is first searched:
+        loading nltk costs about a second, and most callers build an
+        ``AliChat`` only to call the model or read a file."""
+        return self.get_stop_words()
 
     def _propose_column_write(self, cur_model, column, new_val):
         """setattr+commit a heuristic column write, gated by the
@@ -4809,8 +4815,6 @@ class AliChat(object):
         self.models_to_search = models_to_search
         self.message = message
         self.page_context = page_context
-        if not self.stop_words:
-            self.stop_words = self.get_stop_words()
         if page_context:
             line = self._format_page_context_line(page_context)
             if line:

@@ -1846,6 +1846,9 @@ def write_df_to_buffer(df, file_name='raw', default_format=True,
     return buffer, zip_file
 
 
+POLL_FIRST_GAP = .025
+
+
 class ClickFailedException(Exception):
     """An element could not be clicked in the allotted attempts."""
 
@@ -1859,11 +1862,15 @@ def poll_until_true(func, func_kwargs=None, attempts=20, sleep=.1,
     returns true or the max number of attempts is reached. If function fails to
     return true and raise_on_fail is set to true, raises exception.
 
+    The gap starts short and grows to ``sleep``, because most conditions
+    come true just after the first look. The time allowed stays
+    ``attempts * sleep``, whatever the number of looks that takes.
+
     :param func: Name of function to be polled
     :param func_kwargs: Dictionary of keyword arguments to be passed into func
-    :param attempts: The amount of times to check before returning/ raising
+    :param attempts: The fewest times to check before returning/ raising
     exception; 20 by default
-    :param sleep: Time in seconds to sleep between polling; .1 s by default
+    :param sleep: Longest time in seconds between checks; .1 s by default
     :param raise_on_fail: Whether to raise an exception if function fails to
     return true before the max number of attempts is reached; True by default
     :param exception_msg: Text to give exception if raised;
@@ -1875,16 +1882,22 @@ def poll_until_true(func, func_kwargs=None, attempts=20, sleep=.1,
     :return: Whether polling succeeded in getting a true value
     """
     return_val = False
-    for x in range(attempts):
-        if not func_kwargs:
-            func_kwargs = {}
+    func_kwargs = func_kwargs or {}
+    budget = attempts * sleep
+    gap = min(sleep, POLL_FIRST_GAP)
+    looks = waited = 0
+    while looks < attempts or waited < budget:
         return_val = func(**func_kwargs)
         if return_val:
             break
-        if sw and click_elem_id and x > (attempts / 2):
+        looks += 1
+        if (sw and click_elem_id and looks > attempts / 2
+                and waited >= budget / 2):
             sw.xpath_from_id_and_click(
                 click_elem_id, load_elem_id=load_elem_id)
-        time.sleep(sleep)
+        time.sleep(gap)
+        waited += gap
+        gap = min(sleep, gap * 1.5)
     if not return_val and raise_on_fail:
         raise Exception(exception_msg)
     return return_val
