@@ -444,20 +444,55 @@ def _col_list(cols):
     return [] if cols is None else list(cols)
 
 
+def _by_value(series, func):
+    """``series.map(func)`` calling ``func`` once per distinct value: a
+    report repeats the same few names and dates down every row. An empty
+    ``series`` is returned as is: mapped through no values it would turn
+    float."""
+    if series.empty:
+        return series
+    values = series.unique()
+    return series.map(dict(zip(values, map(func, values))))
+
+
+def _by_cell(frame, func):
+    """``frame.map(func)`` calling ``func`` once per distinct value over
+    every column together: the vendor matrix is some 145 text columns of
+    mostly blanks, and each plan apply casts it several times."""
+    codes, values = pd.factorize(frame.to_numpy(dtype=object).ravel())
+    cells = np.array([func(value) for value in values], dtype=object)[codes]
+    return pd.DataFrame(cells.reshape(frame.shape), index=frame.index,
+                        columns=frame.columns)
+
+
+def _money_text(value):
+    return value.replace('$', '').replace(',', '')
+
+
+def _one_space(value):
+    return _WHITESPACE_RUN.sub(' ', value).strip()
+
+
 def data_to_type(df, float_col=None, date_col=None, str_col=None, int_col=None,
                  fill_empty=True):
+    """``df`` with each listed column cast; a copy, so the caller's frame
+    is left as is.
+
+    A float column goes through its text even when already numeric: the
+    text keeps 16 significant digits, so arithmetic noise such as
+    ``0.30000000000000004`` reads back as ``0.3``.
+    """
     df = df.loc[:, ~df.columns.duplicated()]
     float_col, date_col, str_col, int_col = map(
         _col_list, (float_col, date_col, str_col, int_col))
     for col in float_col:
         if col not in df:
             continue
-        df[col] = fill_na(df[col], 0)
-        df[col] = df[col].astype('U')
-        df[col] = df[col].apply(lambda x: x.replace('$', ''))
-        df[col] = df[col].apply(lambda x: x.replace(',', ''))
-        df[col] = pd.to_numeric(df[col], errors='coerce')
-        df[col] = df[col].astype(float)
+        values = fill_na(df[col], 0)
+        text = values.astype('U')
+        if not pd.api.types.is_numeric_dtype(values):
+            text = _by_value(text, _money_text)
+        df[col] = pd.to_numeric(text, errors='coerce').astype(float)
     for col in date_col:
         if col not in df:
             continue
@@ -470,13 +505,11 @@ def data_to_type(df, float_col=None, date_col=None, str_col=None, int_col=None,
             )
         else:
             df[col] = fill_na(df[col], pd.Timestamp('nat'))
-        df[col] = df[col].astype('U')
-        df[col] = df[col].apply(lambda x: string_to_date(x))
+        df[col] = _by_value(df[col].astype('U'), string_to_date)
         df[col] = pd.to_datetime(df[col], errors='coerce').dt.normalize()
     str_col = [col for col in dict.fromkeys(str_col) if col in df]
     if str_col:
-        df[str_col] = df[str_col].astype('U').map(
-            lambda x: _WHITESPACE_RUN.sub(' ', x).strip())
+        df[str_col] = _by_cell(df[str_col].astype('U'), _one_space)
     for col in int_col:
         if col not in df:
             continue
