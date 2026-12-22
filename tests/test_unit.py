@@ -10700,3 +10700,34 @@ class TestCheckConfig:
         with caplog.at_level(logging.ERROR), pytest.raises(SystemExit):
             yvapi.YvApi().input_config(float('nan'))
         assert [x.levelname for x in caplog.records] == ['ERROR']
+
+
+class TestReportingSetupChecks:
+    def test_google_test_connection_keeps_a_campaign_filter_hyphen(self):
+        """A customer id matches without its dashes; a campaign filter
+        keeps its own."""
+        df = pd.DataFrame({
+            'customer.id': ['5420000001'],
+            'Campaign': ['Emberfall_Pre-Registration_US_Gen R']})
+        assert awapi.AwApi.check_df(df, '542-000-0001')
+        assert awapi.AwApi.check_df(
+            df, 'Emberfall_Pre-Registration_US', column='Campaign')
+        assert not awapi.AwApi.check_df(
+            df, 'Emberfall_Launch', column='Campaign')
+
+    @pytest.mark.parametrize('published,status', ((True, 'ok'),
+                                                  (False, 'skipped')))
+    def test_publishing_the_workbook_is_a_run_step(
+            self, tmp_path, monkeypatch, published, status):
+        """The Tableau publish is its own run step, skipped when the
+        workbook did not publish."""
+        tab = types.SimpleNamespace(
+            create_publish_workbook_hyper=lambda db, **kw: published)
+        monkeypatch.setattr(exp.tbapi, 'TabApi', lambda: tab)
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / 'config').mkdir()
+        assert exp.ExportHandler.update_tableau(None, 'auto_x') is published
+        stats = tmp_path / 'config' / utl.run_stats_file
+        record = json.loads(stats.read_text())[-1]
+        assert (record['step'], record['status']) == (
+            'tableau_publish', status)

@@ -145,12 +145,14 @@ class ExportHandler(object):
         :param view_name: view to publish as extract and workbook
         :returns: True when the workbook published
         """
-        tb = tbapi.TabApi()
-        published = tb.create_publish_workbook_hyper(
-            db, table_name=view_name, new_wb_name=view_name)
-        if not published:
-            logging.warning(
-                'Tableau was not updated for view: {}'.format(view_name))
+        with utl.TimedStep('tableau_publish') as step:
+            tb = tbapi.TabApi()
+            published = tb.create_publish_workbook_hyper(
+                db, table_name=view_name, new_wb_name=view_name)
+            if not published:
+                step.status = 'skipped'
+                logging.warning(
+                    'Tableau was not updated for view: {}'.format(view_name))
         return published
 
     def export_ftp(self, exp_key):

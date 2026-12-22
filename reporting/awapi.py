@@ -700,10 +700,14 @@ class AwApi(object):
 
     @staticmethod
     def check_df(df, str_filter, column='customer.id'):
+        """Whether any row's ``column`` contains ``str_filter``; only a
+        customer id drops its dashes, as the API returns it without."""
         if df.empty:
             return False
         else:
-            str_filter = str(str_filter).replace('-', '')
+            str_filter = str(str_filter)
+            if column == 'customer.id':
+                str_filter = str_filter.replace('-', '')
             df = df[df[column].str.contains(str_filter)]
             df = df.reset_index(drop=True)
             if df.empty:
