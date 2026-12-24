@@ -235,9 +235,9 @@ PAY_OR_CONSENT = (
     '</body></html>')
 LATE_PAINT = (
     '<html><body style="margin:0;background:#eef2f7"><script>'
-    "setTimeout(() => { document.body.innerHTML = `<h1 style=\"font-size:"
-    "120px;color:#000\">Painted at last</h1><p>${'words '.repeat(200)}"
-    "</p>`; }, 1500);"
+    "window.paint = () => { document.body.innerHTML = `<h1 style=\"font-"
+    "size:120px;color:#000\">Painted at last</h1><p>${'words '.repeat(200)}"
+    "</p>`; }; setTimeout(window.paint, 1500);"
     '</script></body></html>')
 CLEARING_CHECK = (
     '<html><head><title>Just a moment...</title></head><body>'
@@ -247,7 +247,7 @@ CLEARING_CHECK = (
     ' () => { window.touched += 1; }));'
     "setTimeout(() => { document.title = 'Example Games';"
     ' document.body.innerHTML = `<h1 style="font-size:120px;color:#000">'
-    "Real news</h1><p>${'words '.repeat(200)}</p>`; }, 3000);"
+    "Real news</h1><p>${'words '.repeat(200)}</p>`; }, 1500);"
     '</script></body></html>')
 PARTIAL_HEAD = (
     '<html><head><title>Slow news</title></head><body style="margin:0">'
@@ -378,7 +378,8 @@ def _start_server(handler):
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
     server.daemon_threads = True
     server.release = threading.Event()
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(.01,),
+                     daemon=True).start()
     return server
 
 
@@ -477,6 +478,29 @@ def _bare_wrapper(**attrs):
     sw = utl.SeleniumWrapper.__new__(utl.SeleniumWrapper)
     vars(sw).update(attrs)
     return sw
+
+
+@pytest.fixture(scope='module')
+def shared_chrome():
+    """One Chrome for every test that only needs a page to read."""
+    sw = utl.SeleniumWrapper()
+    yield sw
+    sw.quit()
+
+
+@pytest.fixture
+def chrome(shared_chrome, monkeypatch):
+    """:func:`shared_chrome` on a blank page, its waits for slow sites cut
+    to what a local file needs; a test patches it through ``monkeypatch``."""
+    for name, value in (('cookie_wait', .1), ('click_settle', .1),
+                        ('retry_settles', {'blank': (.1, .5),
+                                           'bot_check': (.1,),
+                                           'consent_wall': (.1,),
+                                           'login_wall': (.1,)})):
+        monkeypatch.setattr(shared_chrome, name, value)
+    shared_chrome.browser.switch_to.default_content()
+    shared_chrome.browser.get('about:blank')
+    return shared_chrome
 
 
 class _ShotCapture(object):
@@ -1732,42 +1756,23 @@ class TestUtils:
         for col in [str_col, float_col, date_col, int_col]:
             assert pd.testing.assert_series_equal(df[col], ndf[col]) is None
 
-    def test_selenium_wrapper(self, tmp_path):
-        test_url = _write_page(tmp_path, 'article.html', ARTICLE_PAGE)
-        sw = utl.SeleniumWrapper()
-        try:
-            assert sw.go_to_url(test_url, sleep=0)
-            assert sw.browser.current_url == test_url
-            assert sw.browser.title == 'Tab title | Example'
-            assert sw.headless is True
-        finally:
-            sw.quit()
-
-    def test_screenshot(self, tmp_path):
+    def test_selenium_wrapper(self, tmp_path, chrome):
+        """A page is reached and shot, and driver commands are capped on
+        the client side, below ``wd.Chrome``'s own 120 seconds."""
         test_url = _write_page(tmp_path, 'article.html', ARTICLE_PAGE)
         image = tmp_path / 'article.png'
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.take_screenshot(test_url, file_name=image, sleep=0)
-            assert sw.browser.title == 'Tab title | Example'
-            with Image.open(image) as capture:
-                assert capture.format == 'PNG'
-                capture.verify()
-        finally:
-            sw.quit()
-
-    def test_command_timeout(self):
-        """Driver commands are capped on the client side, below
-        ``wd.Chrome``'s own 120 seconds, and a timed-out one is not re-sent.
-        """
-        sw = utl.SeleniumWrapper()
-        executor = sw.browser.command_executor
-        pool_kw = executor._conn.connection_pool_kw
-        try:
-            assert executor.client_config.timeout == sw.command_timeout
-            assert pool_kw['retries'] is sw.command_retries
-        finally:
-            sw.quit()
+        assert chrome.go_to_url(test_url, sleep=0)
+        assert chrome.browser.current_url == test_url
+        assert chrome.headless is True
+        chrome.take_screenshot(test_url, file_name=image, sleep=0)
+        assert chrome.browser.title == 'Tab title | Example'
+        with Image.open(image) as capture:
+            assert capture.format == 'PNG'
+            capture.verify()
+        executor = chrome.browser.command_executor
+        assert executor.client_config.timeout == chrome.command_timeout
+        assert executor._conn.connection_pool_kw['retries'] is (
+            chrome.command_retries)
 
     def test_a_timed_out_command_is_sent_once(self):
         """A driver that stops answering costs one command timeout per
@@ -1786,19 +1791,15 @@ class TestUtils:
                 executor.execute(Command.QUIT, {'sessionId': 'x'})
         assert len(driver.held) == 1
 
-    def test_go_to_url_restarts_dead_session(self, tmp_path, monkeypatch):
+    def test_go_to_url_restarts_dead_session(self, tmp_path, chrome):
         """A hung driver is replaced, not retried into another hang."""
         url = _write_page(tmp_path, 'article.html', ARTICLE_PAGE)
-        sw = utl.SeleniumWrapper()
-        first_browser = sw.browser
-        monkeypatch.setattr(sw.browser, 'get', _raise_read_timeout)
-        try:
-            assert sw.go_to_url(url, sleep=0)
-            assert sw.browser is not first_browser
-            assert sw.browser.current_url == url
-            assert sw.browser.title == 'Tab title | Example'
-        finally:
-            sw.quit()
+        first_browser = chrome.browser
+        first_browser.get = _raise_read_timeout
+        assert chrome.go_to_url(url, sleep=0)
+        assert chrome.browser is not first_browser
+        assert chrome.browser.current_url == url
+        assert chrome.browser.title == 'Tab title | Example'
 
     def test_quit_survives_dead_session(self):
         """Callers quit from a ``finally``, so quit must never raise.
@@ -1883,21 +1884,16 @@ class TestUtils:
 
     @requires_local_browser
     def test_a_killed_driver_leaves_no_chrome(self):
-        """A driver killed under a live browser still leaves no Chrome
-        and no profile behind once quit."""
+        """The Chrome a killed driver leaves is found by its profile and
+        killed too."""
         sw = utl.SeleniumWrapper()
         profile = sw.browser_profile
-        try:
-            assert len(utl.SeleniumWrapper.profile_pids(profile)) == 1
-            sw.browser.service.process.kill()
-            sw.browser.service.process.wait(timeout=10)
-        finally:
-            sw.quit()
-        for _ in range(40):
-            if not utl.SeleniumWrapper.profile_pids(profile):
-                break
-            time.sleep(0.25)
-        assert utl.SeleniumWrapper.profile_pids(profile) == []
+        sw.browser.service.process.kill()
+        sw.browser.service.process.wait(timeout=10)
+        assert sw.reap_browser() == 1
+        assert utl.poll_until_true(
+            lambda: not utl.SeleniumWrapper.profile_pids(profile),
+            attempts=40, sleep=.25)
 
     def test_scrape_quits_browser_on_error(self, monkeypatch):
         """A scrape that raises mid-run still reaps its browser.
@@ -2006,106 +2002,68 @@ class TestUtils:
                 raise ValueError('scrape failed')
         assert len(quits) == 2
 
-    def test_accept_cookies_on_page(self, tmp_path):
-        """The consent button is clicked, the decoys are not."""
-        url = _write_page(tmp_path, 'banner.html', COOKIE_BANNER)
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.go_to_url(url, sleep=0)
-            found = sw.find_accept_buttons(sw.get_accept_xpath())
-            assert [x.text for x in found] == ['Accept All Cookies']
-            sw.accept_cookies()
-            assert sw.browser.execute_script('return window.picked;') == (
-                'accept')
-        finally:
-            sw.quit()
+    @pytest.mark.parametrize('body, found, picked', [
+        (COOKIE_BANNER, ['Accept All Cookies'], 'accept'),
+        ('<button onclick="window.picked=\'pay\'">Je m’abonne</button>'
+         '<button onclick="window.picked=\'accept\'">J’accepte</button>',
+         ['J’accepte'], 'accept'),
+        (COOKIE_DECOYS, [], None)], ids=['banner', 'typeset', 'decoys'])
+    def test_accept_cookies_on_page(self, tmp_path, chrome, body, found,
+                                    picked):
+        """The consent button is clicked, a typeset apostrophe and all;
+        subscribe, body copy and a settings control are not: 'OK' is in
+        'COOKIES' and 'Continue' in 'Continue reading'."""
+        html = body if '<html' in body else f'<html><body>{body}</body></html>'
+        chrome.go_to_url(_write_page(tmp_path, 'page.html', html), sleep=0)
+        buttons = chrome.find_accept_buttons(chrome.get_accept_xpath())
+        assert [x.text for x in buttons] == found
+        chrome.accept_cookies()
+        assert chrome.browser.execute_script(
+            'return window.picked;') == picked
 
-    def test_accept_cookies_in_iframe(self, tmp_path):
+    def test_accept_cookies_in_iframe(self, tmp_path, chrome):
         """A banner living in a frame is still reached."""
         _write_page(tmp_path, 'frame.html', COOKIE_FRAME)
         url = _write_page(tmp_path, 'framed.html', COOKIE_FRAME_PAGE)
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.go_to_url(url, sleep=0)
-            sw.accept_cookies()
-            sw.switch_to_frame(sw.browser.find_element(By.TAG_NAME, 'iframe'))
-            picked = sw.browser.find_element(
-                By.TAG_NAME, 'body').get_attribute('data-picked')
-            assert picked == 'accept'
-        finally:
-            sw.quit()
+        sw = chrome
+        sw.go_to_url(url, sleep=0)
+        sw.accept_cookies()
+        sw.switch_to_frame(sw.browser.find_element(By.TAG_NAME, 'iframe'))
+        picked = sw.browser.find_element(
+            By.TAG_NAME, 'body').get_attribute('data-picked')
+        assert picked == 'accept'
 
-    @requires_local_browser
-    def test_accept_cookies_reads_a_typeset_apostrophe(self, tmp_path):
-        """A typeset apostrophe still matches, and subscribe is not
-        pressed."""
-        html = ('<html><body><button onclick="window.picked=\'pay\'">'
-                'Je m’abonne</button><button onclick="window.picked='
-                '\'accept\'">J’accepte</button></body></html>')
-        url = _write_page(tmp_path, 'french.html', html)
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.go_to_url(url, sleep=0)
-            found = sw.find_accept_buttons(sw.get_accept_xpath())
-            assert [x.text for x in found] == ['J’accepte']
-            sw.accept_cookies()
-            assert sw.browser.execute_script('return window.picked;') == (
-                'accept')
-        finally:
-            sw.quit()
-
-    def test_accept_cookies_ignores_decoys(self, tmp_path):
-        """Body copy and a settings control are not consent buttons.
-
-        'OK' is a substring of 'COOKIES' and 'Continue' of 'Continue
-        reading', so a page with no accept button at all used to offer
-        several matches.
-        """
-        html = '<html><body>{}</body></html>'.format(COOKIE_DECOYS)
-        url = _write_page(tmp_path, 'decoys.html', html)
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.go_to_url(url, sleep=0)
-            assert sw.find_accept_buttons(sw.get_accept_xpath()) == []
-            sw.accept_cookies()
-            assert sw.browser.execute_script('return window.picked;') is None
-        finally:
-            sw.quit()
-
-    def test_scan_ad_slots_reads_without_clicking(self, tmp_path):
+    def test_scan_ad_slots_reads_without_clicking(self, tmp_path, chrome):
         """The marked frame is shot and read -- marker, size, landing
         page off the click url's adurl, alt text -- the plain frame and
         the empty container are not slots, nothing is clicked in either
         document, and the page is left on its default content."""
         _write_page(tmp_path, 'creative.html', AD_CREATIVE)
         url = _write_page(tmp_path, 'adpage.html', AD_PAGE)
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.go_to_url(url, sleep=0)
-            slots = sw.scan_ad_slots(
-                shot_prefix=str(tmp_path / 'adpage_Desktop'))
-            assert len(slots) == 1
-            slot = slots[0]
-            assert slot['evidence'] == ['marker google_ads_iframe',
-                                        'size 300x250']
-            assert slot['landing_domain'] == 'landing.example.com'
-            assert 'Buy Game X' in slot['text']
-            assert (slot['width'], slot['height']) == (300, 250)
-            assert os.path.isfile(slot['shot_path'])
-            view = sw.browser.execute_script(sw.view_size_script)
-            with Image.open(slot['context_path']) as img:
-                assert img.size[0] == view['w']
-            assert slot['context_path'].endswith('_ctx.jpg')
-            assert 0 <= slot['context_top'] <= slot['top']
-            assert sw.browser.execute_script('return window.clicked;') == 0
-            frame = sw.browser.find_element(By.ID, 'google_ads_iframe_1')
-            sw.switch_to_frame(frame)
-            assert sw.browser.execute_script('return window.clicked;') == 0
-        finally:
-            sw.quit()
+        sw = chrome
+        sw.go_to_url(url, sleep=0)
+        slots = sw.scan_ad_slots(
+            shot_prefix=str(tmp_path / 'adpage_Desktop'))
+        assert len(slots) == 1
+        slot = slots[0]
+        assert slot['evidence'] == ['marker google_ads_iframe',
+                                    'size 300x250']
+        assert slot['landing_domain'] == 'landing.example.com'
+        assert 'Buy Game X' in slot['text']
+        assert (slot['width'], slot['height']) == (300, 250)
+        assert os.path.isfile(slot['shot_path'])
+        view = sw.browser.execute_script(sw.view_size_script)
+        with Image.open(slot['context_path']) as img:
+            assert img.size[0] == view['w']
+        assert slot['context_path'].endswith('_ctx.jpg')
+        assert 0 <= slot['context_top'] <= slot['top']
+        assert sw.browser.execute_script('return window.clicked;') == 0
+        frame = sw.browser.find_element(By.ID, 'google_ads_iframe_1')
+        sw.switch_to_frame(frame)
+        assert sw.browser.execute_script('return window.clicked;') == 0
 
     def test_slot_shot_is_the_slot_and_leaves_the_browser_well(
-            self, tmp_path):
+            self, tmp_path, chrome):
         """A slot's shot is the slot below the fold, creative drawn, and
         the browser still shoots the next page."""
         _write_page(tmp_path, 'creative.html', (
@@ -2114,20 +2072,18 @@ class TestUtils:
         url = _write_page(tmp_path, 'adpage.html', AD_PAGE)
         after = _write_page(tmp_path, 'article.html', LONG_ARTICLE)
         shot = tmp_path / 'slot.png'
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.go_to_url(url, sleep=1)
-            frame = sw.browser.find_element(By.ID, 'google_ads_iframe_1')
-            assert sw.shoot_elem(frame, str(shot)) == str(shot)
-            context = str(tmp_path / 'context.jpg')
-            path, top = sw.shoot_context(frame, context)
-            box = sw.browser.execute_script(sw.elem_box_script, frame)
-            hidden = sw.browser.find_element(By.ID, 'div-gpt-ad-1')
-            assert sw.shoot_elem(hidden, str(tmp_path / 'no.png')) == ''
-            verdict = sw.take_screenshot(after,
-                                         str(tmp_path / 'after.png'))
-        finally:
-            sw.quit()
+        sw = chrome
+        sw.go_to_url(url, sleep=0)
+        frame = sw.browser.find_element(By.ID, 'google_ads_iframe_1')
+        assert sw.shoot_elem(frame, str(shot)) == str(shot)
+        context = str(tmp_path / 'context.jpg')
+        path, top = sw.shoot_context(frame, context)
+        box = sw.browser.execute_script(sw.elem_box_script, frame)
+        hidden = sw.browser.find_element(By.ID, 'div-gpt-ad-1')
+        assert sw.shoot_elem(hidden, str(tmp_path / 'no.png')) == ''
+        verdict = sw.take_screenshot(after,
+                                     str(tmp_path / 'after.png'),
+                                     sleep=0)
         with Image.open(shot) as img:
             assert img.size == (300, 250)
             red, green, blue = img.convert('RGB').getpixel((290, 240))
@@ -2164,26 +2120,23 @@ class TestUtils:
         assert blind.shoot_context(None, str(shot)) == ('', None)
         assert not shot.exists()
 
-    def test_page_vitals_reads_the_shown_page(self, tmp_path):
+    def test_page_vitals_reads_the_shown_page(self, tmp_path, chrome):
         """A page loaded after the browser started answers every lab
         field without a raise."""
         _write_page(tmp_path, 'creative.html', AD_CREATIVE)
         url = _write_page(tmp_path, 'adpage.html', AD_PAGE)
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.go_to_url(url, sleep=1)
-            vitals = sw.page_vitals()
-            assert vitals['lab_lcp_ms'] is None or vitals['lab_lcp_ms'] >= 0
-            assert vitals['lab_cls'] is None or vitals['lab_cls'] >= 0
-            assert vitals['lab_ttfb_ms'] >= 0
-            assert vitals['page_kilobytes'] >= 0
-            assert vitals['third_party_hosts'] == 0
-            assert vitals['viewport']['w'] > 0
-            assert vitals['ad_frames'] is None or vitals['ad_frames'] >= 0
-            cands = sw.find_ad_candidates()
-            assert all(c['top'] >= 0 and c['left'] >= 0 for c in cands)
-        finally:
-            sw.quit()
+        sw = chrome
+        sw.go_to_url(url, sleep=0)
+        vitals = sw.page_vitals()
+        assert vitals['lab_lcp_ms'] is None or vitals['lab_lcp_ms'] >= 0
+        assert vitals['lab_cls'] is None or vitals['lab_cls'] >= 0
+        assert vitals['lab_ttfb_ms'] >= 0
+        assert vitals['page_kilobytes'] >= 0
+        assert vitals['third_party_hosts'] == 0
+        assert vitals['viewport']['w'] > 0
+        assert vitals['ad_frames'] is None or vitals['ad_frames'] >= 0
+        cands = sw.find_ad_candidates()
+        assert all(c['top'] >= 0 and c['left'] >= 0 for c in cands)
 
     def test_count_ad_frames_walks_the_tree(self):
         tree = {'frame': {'id': '1'},
@@ -2198,41 +2151,38 @@ class TestUtils:
         assert utl.SeleniumWrapper.count_ad_frames(tree) == 2
         assert utl.SeleniumWrapper.count_ad_frames({}) == 0
 
-    def test_scroll_through_only_when_asked(self, tmp_path):
+    def test_scroll_through_only_when_asked(self, tmp_path, chrome,
+                                            monkeypatch):
         """The default shot never moves the page; ``scroll_first``
         walks it and comes back to the top."""
         url = _write_page(tmp_path, 'tall.html', TALL_PAGE)
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.go_to_url(url, sleep=0)
-            sw.take_screenshot(file_name=str(tmp_path / 'a.png'))
-            assert sw.browser.execute_script('return window.scrolls;') == 0
-            sw.take_screenshot(file_name=str(tmp_path / 'b.png'),
-                               scroll_first=True)
-            assert sw.browser.execute_script('return window.scrolls;') > 0
-            assert sw.browser.execute_script('return window.scrollY;') == 0
-        finally:
-            sw.quit()
+        sw = chrome
+        monkeypatch.setattr(sw, 'scroll_through', functools.partial(
+            sw.scroll_through, pause=.05))
+        sw.go_to_url(url, sleep=0)
+        sw.take_screenshot(file_name=str(tmp_path / 'a.png'))
+        assert sw.browser.execute_script('return window.scrolls;') == 0
+        sw.take_screenshot(file_name=str(tmp_path / 'b.png'),
+                           scroll_first=True)
+        assert sw.browser.execute_script('return window.scrolls;') > 0
+        assert sw.browser.execute_script('return window.scrollY;') == 0
 
     @requires_local_browser
     def test_the_shot_is_of_the_top_of_a_smooth_scrolling_page(
-            self, tmp_path):
+            self, tmp_path, chrome):
         """``scroll-behavior: smooth`` does not leave the shot mid-way;
         the walk still reaches the bottom."""
         url = _write_page(tmp_path, 'smooth.html', SMOOTH_PAGE)
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.go_to_url(url, sleep=0)
-            sw.browser.execute_script(sw.scroll_part_script, 0.8)
-            far = sw.browser.execute_script('return window.scrollY;')
-            sw.prepare_shot(None, False)
-            back = sw.browser.execute_script('return window.scrollY;')
-            sw.scroll_through(steps=2, pause=0.1)
-            walked = sw.browser.execute_script(
-                'return [window.scrollY, window.deepest,'
-                ' document.body.scrollHeight - window.innerHeight];')
-        finally:
-            sw.quit()
+        sw = chrome
+        sw.go_to_url(url, sleep=0)
+        sw.browser.execute_script(sw.scroll_part_script, 0.8)
+        far = sw.browser.execute_script('return window.scrollY;')
+        sw.prepare_shot(None, False)
+        back = sw.browser.execute_script('return window.scrollY;')
+        sw.scroll_through(steps=2, pause=0.1)
+        walked = sw.browser.execute_script(
+            'return [window.scrollY, window.deepest,'
+            ' document.body.scrollHeight - window.innerHeight];')
         assert far > 5000 and back == 0
         assert walked[0] == 0 and walked[1] >= walked[2] - 1
 
@@ -2326,48 +2276,42 @@ class TestUtils:
             'https://www.example.org/articles/big-story']
         assert pick([], base, 3) == []
 
-    def test_scan_ad_slots_finds_native_widget(self, tmp_path):
+    def test_scan_ad_slots_finds_native_widget(self, tmp_path, chrome):
         """A Taboola container and an ad-slot div are read as slots; the
         oversized wrapper and the bare video are not, and nothing is
         clicked."""
         _write_page(tmp_path, 'creative.html', AD_CREATIVE)
         url = _write_page(tmp_path, 'native.html', NATIVE_PAGE)
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.go_to_url(url, sleep=0)
-            slots = sw.scan_ad_slots(
-                shot_prefix=str(tmp_path / 'native_Desktop'))
-            assert [s['evidence'] for s in slots] == [
-                ['native taboola'], ['container ad-slot', 'size 300x250']]
-            assert all(os.path.isfile(s['shot_path']) for s in slots)
-            assert sw.browser.execute_script('return window.clicked;') == 0
-        finally:
-            sw.quit()
+        sw = chrome
+        sw.go_to_url(url, sleep=0)
+        slots = sw.scan_ad_slots(
+            shot_prefix=str(tmp_path / 'native_Desktop'))
+        assert [s['evidence'] for s in slots] == [
+            ['native taboola'], ['container ad-slot', 'size 300x250']]
+        assert all(os.path.isfile(s['shot_path']) for s in slots)
+        assert sw.browser.execute_script('return window.clicked;') == 0
 
-    def test_full_page_shot_is_capped(self, tmp_path):
+    def test_full_page_shot_is_capped(self, tmp_path, chrome):
         """A shown page gets a full-page jpeg no taller than the cap
         beside its viewport png, named on ``last_full_shot``; a shot
         that did not ask for one resets it."""
         url = _write_page(tmp_path, 'story.html', LONG_ARTICLE)
         png, jpg = str(tmp_path / 'a.png'), str(tmp_path / 'a_full.jpg')
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.go_to_url(url, sleep=0)
-            assert sw.take_screenshot(file_name=png, full_file_name=jpg) == (
-                'ok', '')
-            assert sw.last_full_shot[0] == jpg
-            assert sw.last_full_shot[1] > sw.full_shot_max_height
-            with Image.open(png) as image:
-                viewport_height = image.height
-            with Image.open(jpg) as image:
-                assert image.format == 'JPEG'
-                assert viewport_height < image.height <= \
-                    sw.full_shot_max_height
-                assert image.width > 0
-            sw.take_screenshot(file_name=png)
-            assert sw.last_full_shot == ('', None)
-        finally:
-            sw.quit()
+        sw = chrome
+        sw.go_to_url(url, sleep=0)
+        assert sw.take_screenshot(file_name=png, full_file_name=jpg) == (
+            'ok', '')
+        assert sw.last_full_shot[0] == jpg
+        assert sw.last_full_shot[1] > sw.full_shot_max_height
+        with Image.open(png) as image:
+            viewport_height = image.height
+        with Image.open(jpg) as image:
+            assert image.format == 'JPEG'
+            assert viewport_height < image.height <= \
+                sw.full_shot_max_height
+            assert image.width > 0
+        sw.take_screenshot(file_name=png)
+        assert sw.last_full_shot == ('', None)
 
     @pytest.mark.parametrize('state, expected', [
         ({'title': 'Just a moment...', 'text': 'Performing security '
@@ -2510,7 +2454,7 @@ class TestUtils:
         assert vendor(['www.example.org'], 'www.example.org') == 'Site direct'
         assert vendor([], '') == ''
 
-    def test_capture_verdict_reads_fixture_pages(self, tmp_path):
+    def test_capture_verdict_reads_fixture_pages(self, tmp_path, chrome):
         """Real Chrome names each interstitial and reports no headless
         user agent or webdriver flag."""
         pages = (('cf.html', CF_INTERSTITIAL, 'bot_check'),
@@ -2520,66 +2464,45 @@ class TestUtils:
                  ('signup.html', SIGNUP_PROMPT, 'login_wall'),
                  ('thin.html', THIN_BANNER, 'ok'),
                  ('banner.html', COOKIE_BANNER, 'ok'))
-        sw = utl.SeleniumWrapper()
-        try:
-            for name, html, expected in pages:
-                sw.go_to_url(_write_page(tmp_path, name, html), sleep=0)
-                assert sw.capture_verdict()[0] == expected, name
-            assert 'HeadlessChrome' not in sw.browser.execute_script(
-                'return navigator.userAgent;')
-            assert sw.browser.execute_script(
-                'return navigator.webdriver;') is None
-        finally:
-            sw.quit()
+        sw = chrome
+        for name, html, expected in pages:
+            sw.go_to_url(_write_page(tmp_path, name, html), sleep=0)
+            assert sw.capture_verdict()[0] == expected, name
+        assert 'HeadlessChrome' not in sw.browser.execute_script(
+            'return navigator.userAgent;')
+        assert sw.browser.execute_script(
+            'return navigator.webdriver;') is None
 
-    def test_take_screenshot_reshoots_a_late_painting_page(self, tmp_path):
+    def test_take_screenshot_reshoots_a_late_painting_page(
+            self, tmp_path, chrome, monkeypatch):
         """The re-shoot after a blank first shot is the file written."""
         url = _write_page(tmp_path, 'late.html', LATE_PAINT)
         seen = []
-        sw = utl.SeleniumWrapper()
-        verdict = sw.capture_verdict
-        sw.capture_verdict = lambda png=None: seen.append(
-            verdict(png)) or seen[-1]
-        try:
-            sw.go_to_url(url, sleep=0)
-            kind, detail = sw.take_screenshot(
-                file_name=str(tmp_path / 'late.png'))
-        finally:
-            sw.quit()
+        read = chrome.capture_verdict
+        monkeypatch.setattr(chrome, 'capture_verdict', lambda png=None: (
+            seen.append(read(png)) or seen[-1]))
+        monkeypatch.setattr(chrome, 'clear_interstitial', lambda kind: (
+            chrome.browser.execute_script('window.paint();')))
+        chrome.go_to_url(url, sleep=0)
+        assert chrome.take_screenshot(
+            file_name=str(tmp_path / 'late.png')) == ('ok', '')
         assert seen[0][0] == 'blank'
-        assert (kind, detail) == ('ok', '')
         assert not utl.SeleniumWrapper.is_solid_png(
             (tmp_path / 'late.png').read_bytes())
 
-    def test_consent_selector_dismisses_a_cmp_modal(self, tmp_path):
-        """A consent platform's button is found by id, not text."""
-        url = _write_page(tmp_path, 'cmp.html', CONSENT_MODAL)
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.go_to_url(url, sleep=0)
-            assert sw.capture_verdict()[0] == 'consent_wall'
-            sw.accept_cookies()
-            assert sw.browser.execute_script('return window.picked;') == (
-                'cmp')
-            assert sw.capture_verdict()[0] == 'ok'
-        finally:
-            sw.quit()
-
-    @requires_local_browser
-    def test_a_button_with_no_text_is_found_by_its_class(self, tmp_path):
-        """A label drawn by CSS is found by class, and subscribe is not
-        pressed."""
-        url = _write_page(tmp_path, 'wall.html', PAY_OR_CONSENT)
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.go_to_url(url, sleep=0)
-            assert sw.capture_verdict()[0] == 'consent_wall'
-            sw.accept_cookies()
-            assert sw.browser.execute_script('return window.picked;') == (
-                'cookies')
-            assert sw.capture_verdict()[0] == 'ok'
-        finally:
-            sw.quit()
+    @pytest.mark.parametrize('page, picked', [
+        (CONSENT_MODAL, 'cmp'), (PAY_OR_CONSENT, 'cookies')],
+        ids=['id', 'class'])
+    def test_consent_selector_dismisses_a_cmp_modal(self, tmp_path, chrome,
+                                                    page, picked):
+        """A consent platform's button is found by id or class, not text,
+        and subscribe is not pressed."""
+        chrome.go_to_url(_write_page(tmp_path, 'cmp.html', page), sleep=0)
+        assert chrome.capture_verdict()[0] == 'consent_wall'
+        chrome.accept_cookies()
+        assert chrome.browser.execute_script(
+            'return window.picked;') == picked
+        assert chrome.capture_verdict()[0] == 'ok'
 
     def test_launch_args_follow_the_capture_options(self):
         """Options drop by prefix, add extras and bring a profile's cache
@@ -2769,43 +2692,38 @@ class TestUtils:
             assert not sw.keep_partial(timeout), change
 
     @requires_local_browser
-    def test_go_to_url_keeps_a_partial_page(self, tmp_path):
-        server = _start_server(_StallingHandler)
-        shot = tmp_path / 'partial.png'
-        sw = utl.SeleniumWrapper(
-            page_load_strategy='eager', capture=utl.CaptureOptions(
-                page_load_timeout=3, shoot_partial=True))
-        try:
-            verdict = sw.take_screenshot(_server_url(server), str(shot))
-        finally:
-            sw.quit()
-            _stop_server(server)
-        assert verdict == ('ok', 'partial load')
-        assert sw.last_nav_error == 'TimeoutException'
-        assert not utl.SeleniumWrapper.is_solid_png(shot.read_bytes())
-
-    @requires_local_browser
-    def test_unreachable_page_stays_error_page(self, tmp_path):
-        """A page that sent nothing leaves the one before it, which is
-        not kept; a refused host and an unasked stall are unreachable."""
+    def test_a_stalled_page_is_partial_or_unreachable(
+            self, tmp_path, chrome, monkeypatch):
+        """What a stalled page did send is shot when the options ask; one
+        that sent nothing leaves the page before it, which is not kept,
+        and a refused host or an unasked stall is unreachable."""
         stalled, silent = (_start_server(_StallingHandler),
                            _start_server(_SilentHandler))
-        sw = utl.SeleniumWrapper(
-            page_load_strategy='eager', capture=utl.CaptureOptions(
-                page_load_timeout=2, shoot_partial=True))
+        shot = tmp_path / 'partial.png'
+        monkeypatch.setattr(chrome, 'restart_and_get',
+                            Mock(return_value=False))
+        monkeypatch.setattr(chrome, 'capture',
+                            utl.CaptureOptions(shoot_partial=True))
+        chrome.browser.set_page_load_timeout(1)
         try:
-            sw.browser.get(_write_page(tmp_path, 'story.html', LONG_ARTICLE))
-            assert not sw.go_to_url(_server_url(silent), sleep=0,
-                                    max_attempts=1)
-            assert not sw.partial_load
-            assert sw.take_screenshot(_closed_port_url()) == (
+            assert chrome.take_screenshot(
+                _server_url(stalled), str(shot), sleep=0) == (
+                'ok', 'partial load')
+            assert chrome.last_nav_error == 'TimeoutException'
+            assert not utl.SeleniumWrapper.is_solid_png(shot.read_bytes())
+            assert not chrome.go_to_url(_server_url(silent), sleep=0,
+                                        max_attempts=1)
+            assert not chrome.partial_load
+            assert chrome.take_screenshot(
+                _closed_port_url(), max_attempts=1) == (
                 'error_page', 'page unreachable: WebDriverException '
                 'net::ERR_CONNECTION_REFUSED')
-            sw.capture = utl.CaptureOptions(page_load_timeout=2)
-            assert sw.take_screenshot(_server_url(stalled)) == (
+            monkeypatch.setattr(chrome, 'capture', utl.CaptureOptions())
+            assert chrome.take_screenshot(
+                _server_url(stalled), max_attempts=1) == (
                 'error_page', 'page unreachable: TimeoutException')
         finally:
-            sw.quit()
+            chrome.browser.set_page_load_timeout(10)
             _stop_server(stalled)
             _stop_server(silent)
 
@@ -2823,41 +2741,39 @@ class TestUtils:
         assert sw.wait_painted(0.1) == drawn
 
     @requires_local_browser
-    def test_take_screenshot_waits_for_paint_when_asked(self, tmp_path):
+    def test_take_screenshot_waits_for_paint_when_asked(
+            self, tmp_path, chrome, monkeypatch):
         """The paint wait replaces the fixed settle and the first shot is
         already drawn."""
         url = _write_page(tmp_path, 'late.html', LATE_PAINT)
-        sw = utl.SeleniumWrapper(capture=utl.CaptureOptions(paint_wait=10))
-        sw.capture_verdict = Mock(return_value=('ok', ''))
-        sw.accept_cookies = Mock()
-        try:
-            start = time.time()
-            sw.take_screenshot(url, str(tmp_path / 'late.png'), sleep=30)
-            png = sw.capture_verdict.call_args.args[0]
-        finally:
-            sw.quit()
+        verdict = Mock(return_value=('ok', ''))
+        monkeypatch.setattr(chrome, 'capture',
+                            utl.CaptureOptions(paint_wait=10))
+        monkeypatch.setattr(chrome, 'capture_verdict', verdict)
+        start = time.time()
+        chrome.take_screenshot(url, str(tmp_path / 'late.png'), sleep=30)
         assert time.time() - start < 20
-        assert sw.capture_verdict.call_count == 1
-        assert not utl.SeleniumWrapper.is_solid_png(png)
+        assert verdict.call_count == 1
+        assert not utl.SeleniumWrapper.is_solid_png(
+            verdict.call_args.args[0])
 
     @requires_local_browser
-    def test_take_screenshot_tags_a_cleared_check(self, tmp_path):
+    def test_take_screenshot_tags_a_cleared_check(
+            self, tmp_path, chrome, monkeypatch):
         """A check that clears by itself is waited out, never touched,
         and the page behind it is shot."""
         url = _write_page(tmp_path, 'check.html', CLEARING_CHECK)
         shot = tmp_path / 'check.png'
-        sw = utl.SeleniumWrapper(
-            capture=utl.CaptureOptions(challenge_wait=20))
-        sw.accept_cookies = Mock()
-        try:
-            kind, detail = sw.take_screenshot(url, str(shot), sleep=0)
-            title = sw.browser.title
-            touched = sw.browser.execute_script('return window.touched;')
-        finally:
-            sw.quit()
-        assert kind == 'ok' and title == 'Example Games' and touched == 0
+        cookies = Mock()
+        monkeypatch.setattr(chrome, 'capture',
+                            utl.CaptureOptions(challenge_wait=20))
+        monkeypatch.setattr(chrome, 'challenge_poll', .2)
+        monkeypatch.setattr(chrome, 'accept_cookies', cookies)
+        kind, detail = chrome.take_screenshot(url, str(shot), sleep=0)
+        assert kind == 'ok' and chrome.browser.title == 'Example Games'
+        assert chrome.browser.execute_script('return window.touched;') == 0
         assert re.fullmatch(r'cleared after \d+s', detail)
-        assert sw.accept_cookies.call_count == 2
+        assert cookies.call_count == 2
         assert not utl.SeleniumWrapper.is_solid_png(shot.read_bytes())
 
     def test_wait_challenge_gives_up_at_the_deadline(self):
@@ -3035,58 +2951,49 @@ class TestUtils:
         assert silent.stops == ['terminate', 'wait']
 
     @requires_local_browser
-    def test_page_state_measures_the_dialog(self, tmp_path):
+    def test_page_state_measures_the_dialog(self, tmp_path, chrome):
         states = []
-        sw = utl.SeleniumWrapper()
-        try:
-            for name, html in (('cmp.html', CONSENT_MODAL),
-                               ('thin.html', THIN_BANNER),
-                               ('story.html', LONG_ARTICLE)):
-                sw.go_to_url(_write_page(tmp_path, name, html), sleep=0)
-                states.append(sw.browser.execute_script(
-                    sw.page_state_script))
-        finally:
-            sw.quit()
+        sw = chrome
+        for name, html in (('cmp.html', CONSENT_MODAL),
+                           ('thin.html', THIN_BANNER),
+                           ('story.html', LONG_ARTICLE)):
+            sw.go_to_url(_write_page(tmp_path, name, html), sleep=0)
+            states.append(sw.browser.execute_script(
+                sw.page_state_script))
         wall, thin, bare = states
         assert wall['cover'] == 1 and wall['buttons'] == ['Accept all']
         assert 0 < thin['cover'] < 0.2 and thin['buttons'] == []
         assert bare['cover'] == 0 and bare['nodes'] > 120
 
     @requires_local_browser
-    def test_login_dialog_is_dismissed(self, tmp_path):
+    def test_login_dialog_is_dismissed(self, tmp_path, chrome):
         """A sign-up prompt is closed by its close control, never its
         account button; a page with no dialog gets no key press."""
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.go_to_url(_write_page(tmp_path, 'check.html',
-                                     CLEARING_CHECK), sleep=0)
-            sw.dismiss_dialog()
-            assert sw.browser.execute_script(
-                'return window.touched;') == 0
-            sw.go_to_url(_write_page(tmp_path, 'signup.html',
-                                     SIGNUP_PROMPT), sleep=0)
-            assert sw.capture_verdict()[0] == 'login_wall'
-            verdict = sw.take_screenshot(
-                file_name=str(tmp_path / 'signup.png'))
-            picked = sw.browser.execute_script('return window.picked;')
-        finally:
-            sw.quit()
+        sw = chrome
+        sw.go_to_url(_write_page(tmp_path, 'check.html',
+                                 CLEARING_CHECK), sleep=0)
+        sw.dismiss_dialog()
+        assert sw.browser.execute_script(
+            'return window.touched;') == 0
+        sw.go_to_url(_write_page(tmp_path, 'signup.html',
+                                 SIGNUP_PROMPT), sleep=0)
+        assert sw.capture_verdict()[0] == 'login_wall'
+        verdict = sw.take_screenshot(
+            file_name=str(tmp_path / 'signup.png'))
+        picked = sw.browser.execute_script('return window.picked;')
         assert verdict == ('ok', '') and picked == 'closed'
 
     @requires_local_browser
-    def test_a_modal_prompt_is_read_past_a_tooltip(self, tmp_path):
+    def test_a_modal_prompt_is_read_past_a_tooltip(self, tmp_path, chrome):
         """The largest dialog counts; a modal sign-in prompt is a wall at
         any size, left by the control worded as the way out."""
         url = _write_page(tmp_path, 'skip.html', SKIP_PROMPT)
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.go_to_url(url, sleep=0)
-            state = sw.browser.execute_script(sw.page_state_script)
-            first = sw.capture_verdict()
-            verdict = sw.take_screenshot(file_name=str(tmp_path / 'a.png'))
-            picked = sw.browser.execute_script('return window.picked;')
-        finally:
-            sw.quit()
+        sw = chrome
+        sw.go_to_url(url, sleep=0)
+        state = sw.browser.execute_script(sw.page_state_script)
+        first = sw.capture_verdict()
+        verdict = sw.take_screenshot(file_name=str(tmp_path / 'a.png'))
+        picked = sw.browser.execute_script('return window.picked;')
         assert state['modal'] is True and 0.05 < state['cover'] < 0.2
         assert first[0] == 'login_wall'
         assert verdict == ('ok', '') and picked == 'skipped'
@@ -3170,19 +3077,16 @@ class TestUtils:
         assert utl.SeleniumWrapper.clean_page_meta(raw) == expected
 
     @requires_local_browser
-    def test_read_page_meta_reads_a_fixture_article(self, tmp_path):
+    def test_read_page_meta_reads_a_fixture_article(self, tmp_path, chrome):
         """A real page's JSON-LD is found inside a graph past a broken
         block, with its tags and absolute feed urls."""
         url = _write_page(tmp_path, 'article.html', ARTICLE_PAGE)
         home = _write_page(tmp_path, 'home.html', HOME_PAGE)
-        sw = utl.SeleniumWrapper()
-        try:
-            sw.go_to_url(url, sleep=0)
-            meta = sw.read_page_meta()
-            sw.go_to_url(home, sleep=0)
-            headlines = sw.read_headlines('https://www.example.com', 5)
-        finally:
-            sw.quit()
+        sw = chrome
+        sw.go_to_url(url, sleep=0)
+        meta = sw.read_page_meta()
+        sw.go_to_url(home, sleep=0)
+        headlines = sw.read_headlines('https://www.example.com', 5)
         assert meta == {
             'title': 'Structured headline',
             'description': 'Open graph summary',
@@ -4688,6 +4592,14 @@ class TestVendormatrix:
         assert out['Gamesight purchases'].tolist() == [7, 1]
         assert out['Download - Other Item Count'].tolist() == [9, 9]
         assert 'Download - Other Item Revenue' not in out.columns
+
+    def test_day_first_date_transform(self):
+        """Two digit years are read month first without it."""
+        df = vm.df_transform(
+            pd.DataFrame({'Date': ['11/12/26', '16/12/26', '2026-12-17']}),
+            'DayFirstDate::Date')
+        assert df['Date'].tolist() == ['2026-12-11', '2026-12-16',
+                                       '2026-12-17']
 
     def test_string_replace_all_transform(self):
         df = pd.DataFrame({
@@ -8420,6 +8332,57 @@ class TestApiReachRows:
         assert dated['Day'].iloc[0] == '2026-01-01'
         assert 'Unique users - no_date - campaign_report' in dated.columns
         assert api.suffix_reach(pd.DataFrame({'Campaign': ['x']}), '').empty
+
+    def test_google_ads_hours_add_up_to_utc_days(self, monkeypatch):
+        """An evening in the account's zone is the next day in UTC, and
+        placement names stay those of an ad level report."""
+        api = awapi.AwApi()
+        asked = []
+        rows = pd.DataFrame({
+            'Day': ['2026-12-10'] * 2 + ['2026-12-11'] * 3,
+            'Hour': [9, 20, 9, 18, 19], 'Time zone': 'America/New_York',
+            'Account': 'Acct', 'Campaign': 'Camp', 'Ad group': 'Group',
+            'campaign.resourceName': 'x', 'Impressions': ['1'] * 5,
+            'Cost': [1.0, 2.0, 4.0, 8.0, 16.0]})
+        monkeypatch.setattr(api, 'request_report_df', lambda report, fields: (
+            asked.append(report['query']) or rows))
+        day = dt.datetime(2026, 12, 11)
+        df = api.get_data(day, day, [utl.utc_field, utl.no_reach_field])
+        assert df[['Day', 'Impressions', 'Cost']].values.tolist() == [
+            ['2026-12-11', 3, 14]]
+        assert df['Ad'].isna().all() and 'Hour' not in df.columns
+        assert '2026-12-10' in asked[0] and '2026-12-12' in asked[0]
+        assert 'FROM ad_group\n' in asked[0]
+        assert 'ad_group_ad' not in asked[0]
+
+    def test_reddit_and_x_days_can_be_utc(self, monkeypatch):
+        """The option moves the days and is not read as an account; without
+        it X keeps the account's own zone."""
+        day = dt.datetime(2026, 12, 11)
+        fields = [utl.utc_field, utl.no_reach_field]
+        assert utl.report_fields(fields) == []
+        api, asked = redapi.RedApi(), []
+        monkeypatch.setattr(api, 'pull_account_id', lambda: 'a2_x')
+        monkeypatch.setattr(api, 'get_custom_events', lambda account: [])
+        monkeypatch.setattr(api, 'get_report', lambda *args: (
+            asked.append(args[-1]['data']) or []))
+        monkeypatch.setattr(api, 'report_to_df',
+                            lambda rows, events: pd.DataFrame())
+        api.get_data_api(day, day, fields)
+        assert asked[0]['time_zone_id'] == 'UTC'
+        assert asked[0]['starts_at'] == '2026-12-11T00:00:00Z'
+        api, zones = twapi.TwApi(), []
+        api.account_id = 'x'
+        monkeypatch.setattr(api, 'get_account_timezone',
+                            lambda: 'America/New_York')
+        monkeypatch.setattr(api, 'get_all_id_dicts', lambda sd: None)
+        monkeypatch.setattr(api, 'reset_dicts', lambda: None)
+        monkeypatch.setattr(api, 'loop_through_dates_for_df',
+                            lambda timezone, **kwargs: zones.append(timezone))
+        api.adid_dict = api.promoted_account_id_dict = api.mcid_dict = {}
+        for asked_fields in (None, [utl.utc_field]):
+            api.get_data(day, day, asked_fields, async_request=False)
+        assert zones == ['America/New_York'] * 3 + ['UTC'] * 3
 
     def test_reddit_rows_are_dated(self, monkeypatch):
         api = redapi.RedApi()

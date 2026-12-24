@@ -91,7 +91,8 @@ user_fields = ['id', 'name', 'screen_name', 'location', 'description',
 
 class TwApi(object):
     api_field_options = (
-        ('CONVERSIONS', 'Add the conversion metric groups'),)
+        ('CONVERSIONS', 'Add the conversion metric groups'),
+        utl.utc_option)
     default_config_file_name = 'twconfig.json'
 
     def __init__(self):
@@ -115,6 +116,7 @@ class TwApi(object):
         self.promoted_account_id_dict = None
         self.tweet_dict = None
         self.usernames = None
+        self.utc_days = False
         self.async_requests = []
         self.v = 12
         self.pw_sheet_id = '18dt84mxha8fAVuhTxMaGcaMBHwf0_mhTS7q7XMadg2o'
@@ -389,6 +391,7 @@ class TwApi(object):
             sd = dt.datetime.today() - dt.timedelta(days=1)
         if ed is None:
             ed = dt.datetime.today() - dt.timedelta(days=1)
+        self.utc_days = utl.in_utc(fields)
         if fields is None:
             return sd, ed, request_fields
         for field in fields:
@@ -462,6 +465,8 @@ class TwApi(object):
             timezone = self.find_account()
             if not timezone:
                 return pd.DataFrame()
+        if self.utc_days:
+            timezone = 'UTC'
         self.get_all_id_dicts(sd)
         for entity in [('PROMOTED_TWEET', self.adid_dict),
                        ('PROMOTED_ACCOUNT', self.promoted_account_id_dict),

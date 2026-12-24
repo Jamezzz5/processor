@@ -81,7 +81,8 @@ class RedApi(object):
     api_field_options = (
         (no_reach_field,
          'Skip the whole range campaign and ad group reach and the daily '
-         'account reach'),)
+         'account reach'),
+        utl.utc_option)
     daily_breakdowns = ['AD_ID', 'DATE']
     daily_fields = [
         'IMPRESSIONS', 'CLICKS', 'SPEND', 'VIDEO_STARTED',
@@ -1138,6 +1139,8 @@ class RedApi(object):
         account_id = self.pull_account_id()
         if not account_id:
             return df
+        if utl.in_utc(fields):
+            self.time_zone_id = 'UTC'
         events = self.get_custom_events(account_id)
         body = self.daily_body(sd, ed, events)
         r = self.get_report(account_id, sd, ed, body)

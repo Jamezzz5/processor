@@ -16,6 +16,11 @@ def load_config():
     test_path = 'tests'
     tmp_path_str = 'tmp'
     file_name = 'end_to_end_config.xlsx'
+    for needed in (file_name, 'rawfile.csv'):
+        if not os.path.exists(os.path.join(test_path, needed)):
+            # Checked before the folders below are moved: the copy of a
+            # missing file is retried for over an hour.
+            pytest.skip('tests/{} is not on this machine'.format(needed))
     tmp_path = os.path.join(test_path, tmp_path_str)
     utl.dir_check(tmp_path)
     load_config = utl.import_read_csv(os.path.join(test_path, file_name))
@@ -59,8 +64,7 @@ def load_config():
 @pytest.mark.usefixtures('load_config')
 class TestEndToEnd:
     """
-    If test suite appears to run infinitely, check that the following files
-    are in the 'processor/tests/' directory and up to date:
+    Skipped unless these files are in the 'processor/tests/' directory:
     * 'end_to_end_config.xlsx'
     * 'rawfile.csv'
     * 'results.csv'
