@@ -410,7 +410,7 @@ class TwApi(object):
         if fields:
             params = {'entity_ids': ','.join(ids),
                       'entity': entity,
-                      'granularity': 'DAY',
+                      'granularity': 'HOUR' if self.utc_days else 'DAY',
                       'start_time': sd,
                       'end_time': ed,
                       'metric_groups': ','.join(fields),
@@ -914,7 +914,7 @@ class TwApi(object):
         ndf = pd.DataFrame(columns=[coldate, colcid])
         ndf = utl.data_to_type(ndf, str_col=[colcid], int_col=[coldate])
         for col in df.columns:
-            tdf = df[col].apply(lambda x: self.clean_data(x)).apply(pd.Series)
+            tdf = df[col].apply(self.day_value).apply(pd.Series)
             tdf = tdf.unstack().reset_index()
             tdf = tdf.rename(columns={0: col, 'level_0': coldate})
             tdf = utl.data_to_type(tdf, str_col=[colcid], int_col=[coldate])
@@ -923,6 +923,15 @@ class TwApi(object):
         df[colspend] /= 1000000
         df[coldate] = df[coldate].map(self.dates).fillna(df[coldate])
         return df
+
+    def day_value(self, x):
+        """One day's figure from a metric's list.  X answers a day only at
+        midnight in the account's own time zone, so a UTC day is asked for
+        by the hour and its hours are added up here."""
+        value = self.clean_data(x)
+        if self.utc_days and isinstance(value, tuple):
+            return sum(hour or 0 for hour in value)
+        return value
 
     @staticmethod
     def clean_data(x):

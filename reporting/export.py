@@ -40,6 +40,22 @@ def clean_upload_text(value):
     return value
 
 
+def _upload_numbers(values, data_type):
+    """Zero blank cells without converting database decimals to text."""
+    kind = pd.api.types.infer_dtype(values)
+    if kind in ('string', 'mixed', 'mixed-integer'):
+        values = values.mask(values.isna() | utl.blank_text(values), '0')
+    else:
+        values = utl.fill_na(values, 0)
+    dtype = float if data_type == 'REAL' else np.int64
+    try:
+        return values.astype(dtype)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(
+            f'Check the numbers in export column {values.name!r} '
+            f'({data_type}).') from error
+
+
 class ExportHandler(object):
     def __init__(self, config_file=None):
         self.export_list = None
@@ -837,19 +853,16 @@ class DFTranslation(object):
 
     @staticmethod
     def df_col_to_type(df, col, data_type):
+        """Apply the export type before grouping or comparing stored rows."""
         if data_type == 'TEXT':
             df[col] = df[col].replace(np.nan, 'None')
             df[col] = df[col].astype('U')
-        if data_type == 'REAL':
-            df[col] = df[col].replace(np.nan, 0)
-            df[col] = df[col].astype(float)
+        if data_type in ('REAL', 'INT'):
+            df[col] = _upload_numbers(df[col], data_type)
         if data_type in ('DATE', 'DATETIME'):
             df[col] = pd.to_datetime(df[col], errors='coerce')
             df[col] = df[col].replace(pd.NaT, None)
             df[col] = df[col].replace(pd.NaT, dt.datetime.today())
-        if data_type == 'INT':
-            df[col] = df[col].replace(np.nan, 0)
-            df[col] = df[col].astype(np.int64)
         return df
 
     def remove_zero_rows(self, df, original_cols):

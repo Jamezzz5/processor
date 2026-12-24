@@ -6371,6 +6371,42 @@ class FakeEngine:
 
 class TestExport:
 
+    def test_blank_metrics_are_zero_before_grouping(
+            self, tmp_path, monkeypatch):
+        """A literal None can be a vendor name or a missing measurement."""
+        monkeypatch.chdir(tmp_path)
+        config = tmp_path / 'config'
+        config.mkdir()
+        (config / 'columns.csv').write_text(
+            'DB,DF,TYPE\nvendor,Vendor,TEXT\nspend,Spend,REAL\n'
+            'clicks,Clicks,REAL\n', encoding='utf-8')
+        (tmp_path / 'data.csv').write_text(
+            'Vendor,Spend,Clicks\n'
+            'A,None,2\nA,1.25,3\nA,-0.50,\n'
+            'None, None ,4\nB,None,0\n', encoding='utf-8')
+        export = exp.DFTranslation('columns.csv', 'data.csv')
+        expected = pd.DataFrame({'vendor': ['A', 'None'],
+                                 'spend': [0.75, 0.0],
+                                 'clicks': [5.0, 4.0]})
+        pd.testing.assert_frame_equal(export.df, expected)
+
+    @pytest.mark.parametrize('data_type, dtype, number', [
+        ('REAL', np.float64, -2.25), ('INT', np.int64, 2 ** 53 + 1)])
+    def test_mixed_upload_numbers_keep_their_precision(
+            self, data_type, dtype, number):
+        """An integer ID above 2**53 would lose a digit through float."""
+        values = [str(number), 4, 'None', None, pd.NA, 'nan', ' ']
+        df = pd.DataFrame({'value': values})
+        result = exp.DFTranslation.df_col_to_type(df, 'value', data_type)
+        assert result['value'].dtype == dtype
+        assert result['value'].tolist() == [number, 4, 0, 0, 0, 0, 0]
+
+    @pytest.mark.parametrize('data_type', ['REAL', 'INT'])
+    def test_invalid_upload_number_names_the_column(self, data_type):
+        df = pd.DataFrame({'clicks': ['4', 'unknown']})
+        with pytest.raises(ValueError, match='clicks'):
+            exp.DFTranslation.df_col_to_type(df, 'clicks', data_type)
+
     def test_clean_upload_text_matches_the_copy_rules(self):
         df = pd.DataFrame({'name': ['a"b\\c\r\nd\te', 'plain', None],
                            'spend': [1.5, 2.0, 3.0]})
@@ -8383,6 +8419,28 @@ class TestApiReachRows:
         for asked_fields in (None, [utl.utc_field]):
             api.get_data(day, day, asked_fields, async_request=False)
         assert zones == ['America/New_York'] * 3 + ['UTC'] * 3
+
+    def test_x_utc_day_adds_up_its_hours(self):
+        """X refuses a UTC day at day granularity unless the account is on
+        UTC, so the option asks by the hour; an hour with nothing is
+        null, and a day asked for whole reads as before."""
+        day = dt.datetime(2026, 12, 11)
+        for in_utc, asked, spend, views in (
+                (True, 'HOUR', [1000000, None] * 12, [1, None] * 12),
+                (False, 'DAY', [12000000], [12])):
+            api = twapi.TwApi()
+            api.utc_days = in_utc
+            _, params = api.create_stats_url(['BILLING'], ['a'], 's', 'e')
+            assert params['granularity'] == asked
+            data = {'data': [{'id': 'a', 'id_data': [{'metrics': {
+                'billed_charge_local_micro': spend,
+                'video_15s_views': views, 'clicks': None}}]}]}
+            df = api.clean_df(api.convert_response_to_df(
+                data, day, pd.DataFrame()))
+            assert len(df) == 1
+            row = df.iloc[0]
+            assert (row[twapi.coldate], row[twapi.colspend],
+                    row['video_15s_views']) == (day, 12, 12)
 
     def test_reddit_rows_are_dated(self, monkeypatch):
         api = redapi.RedApi()
