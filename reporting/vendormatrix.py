@@ -118,11 +118,13 @@ class VendorMatrix(object):
         self.plan_net_check()
         drop = self.vm.columns[self.vm.columns.str.startswith('|')]
         self.vm = utl.col_removal(self.vm, 'vm', drop)
-        self.vm = utl.data_to_type(self.vm, [], vmc.datecol, vmc.barsplitcol)
+        self.vm = utl.data_to_type(self.vm, date_col=vmc.datecol)
         self.vl = self.vm[vmc.vendorkey].tolist()
-        bar_cols = [x for x in vmc.barsplitcol if x in self.vm.columns]
-        self.vm[bar_cols] = self.vm[bar_cols].map(lambda x: x.split('|'))
         self.vm = self.vm.set_index(vmc.vendorkey).to_dict()
+        for col in vmc.barsplitcol:
+            if col in self.vm:
+                self.vm[col] = {vk: utl.one_space(str(cell)).split('|')
+                                for vk, cell in self.vm[col].items()}
 
     def vm_import_keys(self):
         for vk in self.vl:
@@ -446,6 +448,7 @@ class VendorMatrix(object):
                 'CombineColumnsUnderscore', 'RawTranslate', 'AddColumn',
                 'FilterCol', 'CombineColumns', 'EqualReplace', 'RenameCol',
                 'PercentDecode', 'PriceCalculate', 'StringReplaceAll',
+                'DayFirstDate',
                 vmc.transform_no_auto_translate]
 
 
@@ -1382,6 +1385,12 @@ def df_single_transform(df, transform, delim_cols=None, vendor_key=None):
                                  merge_col=['merge-col', 'merge-col'])
             df = err.merge_df
             df = df.drop('_merge', axis=1)
+    elif transform_type == 'DayFirstDate':
+        for col in [x for x in transform[1:] if x in df.columns]:
+            days = pd.to_datetime(df[col], format='%d/%m/%y',
+                                  errors='coerce')
+            df[col] = days.dt.strftime('%Y-%m-%d').where(
+                days.notna(), df[col])
     elif transform_type == 'DateSplit':
         start_date = transform[1]
         end_date = transform[2]

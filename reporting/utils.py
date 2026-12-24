@@ -62,6 +62,8 @@ na_values = ['', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN',
 sheet_name_splitter = ':::'
 tmp_file_suffix = 'TMP'
 no_reach_field = 'No Reach'
+utc_field = 'UTC'
+utc_option = (utc_field, 'Count days in UTC, not the account time zone')
 reach_label_field = 'Reach Label'
 multi_campaign_label = 'Multi-campaign'
 platform_report_level = 'vendor'
@@ -457,8 +459,8 @@ def _by_value(series, func):
 
 def _by_cell(frame, func):
     """``frame.map(func)`` calling ``func`` once per distinct value over
-    every column together: the vendor matrix is some 145 text columns of
-    mostly blanks, and each plan apply casts it several times."""
+    every column together: a dictionary's text columns are mostly blanks
+    and repeats."""
     codes, values = pd.factorize(frame.to_numpy(dtype=object).ravel())
     cells = np.array([func(value) for value in values], dtype=object)[codes]
     return pd.DataFrame(cells.reshape(frame.shape), index=frame.index,
@@ -469,7 +471,7 @@ def _money_text(value):
     return value.replace('$', '').replace(',', '')
 
 
-def _one_space(value):
+def one_space(value):
     return _WHITESPACE_RUN.sub(' ', value).strip()
 
 
@@ -509,7 +511,7 @@ def data_to_type(df, float_col=None, date_col=None, str_col=None, int_col=None,
         df[col] = pd.to_datetime(df[col], errors='coerce').dt.normalize()
     str_col = [col for col in dict.fromkeys(str_col) if col in df]
     if str_col:
-        df[str_col] = _by_cell(df[str_col].astype('U'), _one_space)
+        df[str_col] = _by_cell(df[str_col].astype('U'), one_space)
     for col in int_col:
         if col not in df:
             continue
@@ -854,6 +856,16 @@ def pull_reach(fields):
     return no_reach_field not in (fields or [])
 
 
+def in_utc(fields):
+    """
+    Whether a card's api fields ask for UTC days.
+
+    :param fields: The card's API_FIELDS values, None when it has none
+    :return: True when the fields carry UTC
+    """
+    return utc_field in (fields or [])
+
+
 def reach_label(fields):
     """
     What a card's reach rows carry in place of a campaign when the
@@ -881,7 +893,7 @@ def report_fields(fields):
     """
     prefix = '{}::'.format(reach_label_field)
     return [x for x in fields or []
-            if str(x) not in ('nan', no_reach_field)
+            if str(x) not in ('nan', no_reach_field, utc_field)
             and not str(x).startswith(prefix)]
 
 
@@ -2047,6 +2059,7 @@ class SeleniumWrapper(object):
         '.sp_choice_type_11', '.jad_cmp_paywall_button-cookies')
     consent_frame_marks = ('sp_message_iframe', 'consent', 'cmp', 'privacy')
     cookie_wait = 2
+    click_settle = 1
     cookie_timeout = 15
     verdict_markers = {
         'bot_check': ('performing security verification', 'just a moment',
@@ -3089,7 +3102,7 @@ class SeleniumWrapper(object):
         if not buttons:
             return False
         try:
-            self.click_on_xpath(sleep=1, elem=buttons[0])
+            self.click_on_xpath(sleep=self.click_settle, elem=buttons[0])
         except (ex.WebDriverException, ClickFailedException) as e:
             logging.warning('Could not accept cookies: {}'.format(e))
             return False
@@ -3184,7 +3197,7 @@ class SeleniumWrapper(object):
             closer = next((x for box in boxes
                            for x in self.find_closers(box)), None)
             if closer:
-                self.click_on_xpath(sleep=1, elem=closer)
+                self.click_on_xpath(sleep=self.click_settle, elem=closer)
         except self.browser_errors + (ClickFailedException,) as e:
             logging.warning(f'Could not dismiss the dialog: {e}')
 

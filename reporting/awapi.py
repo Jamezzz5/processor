@@ -6,6 +6,7 @@ import time
 import logging
 import requests
 import json.decoder
+import numpy as np
 import pandas as pd
 import datetime as dt
 import reporting.utils as utl
@@ -51,6 +52,8 @@ class ReportColumn(object):
 
 class AwApiReportBuilder(object):
     date = ReportColumn('date', 'Day', 'segments')
+    hour = ReportColumn('hour', 'Hour', 'segments')
+    time_zone = ReportColumn('time_zone', 'Time zone', 'customer')
     impressions = ReportColumn('impressions', 'Impressions', 'metrics')
     clicks = ReportColumn('clicks', 'Clicks', 'metrics')
     cost = ReportColumn('cost_micros', 'Cost', 'metrics')
@@ -152,7 +155,8 @@ class AwApi(object):
         ('no_date', 'Drop the date parameters'),
         ('Device', 'Add the device dimension'),
         (no_reach_field,
-         'Skip the whole range and the daily campaign reach'))
+         'Skip the whole range and the daily campaign reach'),
+        utl.utc_option)
     version = 24
     base_url = 'https://googleads.googleapis.com/v{}/customers/'.format(version)
     report_url = '/googleAds:searchStream'
@@ -362,11 +366,63 @@ class AwApi(object):
                 params = [x for x in params if x not in self.rb.date_params]
             if 'no_date' in fields and 'Conversions' in fields:
                 params = self.rb.no_date_params + self.rb.conv_metrics
+            if utl.in_utc(fields):
+                params = self.utc_params()
             for field in fields:
                 if field == 'Device':
                     metrics += [self.rb.device]
         api_fields = metrics + params
         return api_fields
+
+    def utc_params(self):
+        """
+        The dimensions of a report that can be moved to UTC days.  Google
+        splits no ad level report by hour, so the ad group is as deep as
+        it goes.
+
+        :return: List of ReportColumns
+        """
+        params = [self.rb.hour, self.rb.time_zone, *self.rb.date_params,
+                  *self.rb.camp_params]
+        if self.report_type != 'campaign':
+            self.report_type = 'ad_group'
+            params += self.rb.ag_params
+        return params
+
+    def to_utc_days(self, df, sd, ed):
+        """
+        Hourly rows in the account's time zone added up into UTC days.
+        The ad column is kept, blank, so placement names stay the ones an
+        ad level report gives an ad without a name.
+
+        :param df: Rows of a report on utc_params
+        :param sd: First UTC day to keep
+        :param ed: Last UTC day to keep
+        :return: df of daily rows
+        """
+        if df.empty:
+            return df
+        day, hour = self.rb.date.display_name, self.rb.hour.display_name
+        zone = self.rb.time_zone.display_name
+        local = pd.to_datetime(df[day]) + pd.to_timedelta(
+            df[hour].astype(int), unit='h')
+        moved = local.dt.tz_localize(
+            df[zone].iloc[0], ambiguous=True,
+            nonexistent='shift_forward').dt.tz_convert('UTC')
+        unused = [x for x in df.columns
+                  if x.endswith((' - Percent', '.resourceName'))]
+        df = df.drop(columns=[hour, zone, *unused])
+        df = df[moved.dt.date.between(sd, ed)].assign(
+            **{day: moved.dt.strftime('%Y-%m-%d')})
+        dims = {x.display_name for x in [
+            *self.rb.date_params, *self.rb.no_date_params,
+            self.rb.conversion_name, self.rb.device]}
+        keys = [x for x in df.columns if x in dims]
+        metrics = [x for x in df.columns if x not in dims]
+        df = utl.data_to_type(df, float_col=metrics)
+        df = df.groupby(keys, dropna=False, as_index=False)[metrics].sum()
+        df[self.rb.ad.display_name] = np.nan
+        return df
 
     def get_report_request_dict(self, sd, ed, fields, report_type=None):
         """
@@ -423,8 +479,13 @@ class AwApi(object):
         sd, ed = self.date_range(sd, ed)
         api_fields = self.parse_fields(fields)
         logging.info('Getting Adwords data from {} until {}'.format(sd, ed))
-        report = self.get_report_request_dict(sd, ed, api_fields)
+        in_utc = utl.in_utc(fields)
+        margin = dt.timedelta(days=int(in_utc))
+        report = self.get_report_request_dict(sd - margin, ed + margin,
+                                              api_fields)
         self.df = self.request_report_df(report, api_fields)
+        if in_utc:
+            self.df = self.to_utc_days(self.df, sd, ed)
         if utl.pull_reach(fields):
             self.df = pd.concat([self.df, self.request_reach(sd, ed)],
                                 ignore_index=True)
