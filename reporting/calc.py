@@ -1,4 +1,6 @@
+import datetime as dt
 import logging
+import os
 import numpy as np
 import pandas as pd
 import reporting.utils as utl
@@ -37,6 +39,20 @@ AGENCY_FEES = 'Agency Fees'
 AGENCY_THRESH = 'Agency Fee Threshold'
 agency_fee_file = 'agencyfee_threshold.csv'
 PROG_FEES = 'Programmatic Fees'
+TAXES = 'Taxes'
+
+LINE = 'Line'
+START = 'Start Date'
+END = 'End Date'
+flat_cost_file = 'flat_costs.csv'
+FLAT_COLS = [LINE, START, END, vmc.cost]
+fee_tier_file = 'agency_fee_tiers.csv'
+FEE_RATE = 'Fee Rate'
+FEE_ON = 'Fee On'
+ON_NET = 'Net'
+ON_TOTAL = 'Total'
+TAX_RATE = 'Tax Rate'
+TIER_COLS = [LINE, vmc.cost, FEE_RATE, FEE_ON, TAX_RATE]
 
 NCF = 'Net Cost Final'
 NC_PRE_CAP = 'Net Cost Pre Cap'
@@ -192,6 +208,105 @@ def net_cost_calculation(df):
     return df
 
 
+def read_line_config(file_name, cols, float_cols=(), date_cols=(),
+                     path=utl.config_path):
+    """The rows of a config file that name a plan line, empty without a
+    file and blank where it lacks a column."""
+    df = pd.DataFrame()
+    if os.path.isfile(os.path.join(path, file_name)):
+        df = utl.import_read_csv(file_name, path)
+    df = df.reindex(columns=cols)
+    for col in float_cols:
+        df[col] = pd.to_numeric(df[col], errors='coerce')
+    for col in date_cols:
+        df[col] = pd.to_datetime(df[col], errors='coerce')
+    return df[df[LINE].notna()].reset_index(drop=True)
+
+
+def flat_costs_by_day(rows):
+    """One line's flat cost rows spread evenly over their dates, never below
+    zero on a day."""
+    parts = []
+    for _, row in rows.iterrows():
+        days = pd.date_range(row[START], row[END])
+        parts.append(pd.Series(row[vmc.cost] / max(len(days), 1), index=days))
+    return pd.concat(parts).groupby(level=0).sum().clip(lower=0)
+
+
+def flat_cost_plan_changes(flats, planned, today):
+    """Rows for what each line's plan gained or lost since its flat cost was
+    last spread. A change goes on the days from ``today`` on, so days
+    already reported keep their cost."""
+    changes = []
+    for line, rows in flats.groupby(LINE):
+        plan = planned.get(line, 0)
+        last = rows[END].max()
+        start = min(max(today, rows[START].min()), last)
+        left = flat_costs_by_day(rows)[start:].sum()
+        change = round(max(plan - rows[vmc.cost].sum(), -left), 2)
+        if plan > 0 and change:
+            changes.append([line, start, last, change])
+    return pd.DataFrame(changes, columns=FLAT_COLS)
+
+
+def share_flat_cost(df, own, delivered, by_day):
+    """Put a line's daily cost on the rows it delivered that day, by
+    impressions and else clicks. A day with none gets a row of its own,
+    returned beside the df."""
+    df.loc[own, vmc.cost] = 0.0
+    live = df[own & delivered]
+    days = live[vmc.date]
+    weight = pd.Series(1.0, index=live.index)
+    for col in [vmc.clicks, vmc.impressions]:
+        if col in live.columns:
+            count = live[col].fillna(0)
+            counted = count.groupby(days).transform('sum') > 0
+            weight = count.where(counted, weight)
+    share = weight / weight.groupby(days).transform('sum')
+    df.loc[live.index, vmc.cost] = (days.map(by_day) * share).fillna(0)
+    idle = by_day[~by_day.index.isin(days)]
+    added = df.loc[[df.loc[own, dctc.PNC].idxmax()] * len(idle)].copy()
+    added[[x for x in vmc.datafloatcol if x in df.columns]] = np.nan
+    added[vmc.date], added[vmc.cost] = idle.index, idle.values
+    added[dctc.PNC] = 0.0
+    return df, added
+
+
+def flat_cost_calculation(df, today=None):
+    """Spread the planned net cost of each line in the flat cost file evenly
+    over its dates. The current day counts once a source has reported it."""
+    flats = read_line_config(flat_cost_file, FLAT_COLS, [vmc.cost],
+                             [START, END])
+    flats = flats.dropna().query(f'`{START}` <= `{END}`')
+    if flats.empty or dctc.PFPN not in df.columns:
+        return df
+    logging.info('Calculating Flat Costs')
+    today = pd.Timestamp(today or dt.date.today())
+    df = utl.data_to_type(df, float_col=[vmc.cost, dctc.PNC])
+    planned = df.groupby(dctc.PFPN)[dctc.PNC].sum()
+    changes = flat_cost_plan_changes(flats, planned, today)
+    if not changes.empty:
+        flats = pd.concat([flats, changes], ignore_index=True)
+        utl.write_file(flats, os.path.join(utl.config_path, flat_cost_file),
+                       atomic=True)
+    delivered = pd.Series(False, index=df.index)
+    if vmc.vendorkey in df.columns:
+        delivered = df[vmc.vendorkey].notna() & ~utl.reach_rows(df)
+    if not (df.loc[delivered, vmc.date] >= today).any():
+        today -= pd.Timedelta(days=1)
+    added = []
+    for line, rows in flats.groupby(LINE):
+        own = df[dctc.PFPN] == line
+        if not own.any():
+            logging.warning(f'{line} has a flat cost but is not in the plan '
+                            'or the data.')
+            continue
+        df, new = share_flat_cost(df, own, delivered,
+                                  flat_costs_by_day(rows)[:today])
+        added.append(new)
+    return pd.concat([df, *added], ignore_index=True)
+
+
 def net_plan_comp(df, p_col=dctc.PFPN, n_cost=vmc.cost, p_cost=dctc.PNC):
     df = utl.data_to_type(df, float_col=[p_cost])
     for col in [p_cost, vmc.cost]:
@@ -300,6 +415,46 @@ def agency_fees_calculation(df):
     return df
 
 
+def tier_cost(spent, sizes, rates):
+    """What a line owes on ``spent``, a number or a series, where each rate
+    covers its size of spend and the last one the rest."""
+    owed, start = 0, 0
+    for size, rate in zip([*sizes[:-1], np.inf], rates):
+        owed += np.clip(spent - start, 0, size) * rate
+        start += size
+    return owed
+
+
+def tiered_fees_calculation(df):
+    """Set Agency Fees and Taxes on the lines in the fee tier file. A day
+    that crosses into the next tier pays each rate on its own part."""
+    tiers = read_line_config(fee_tier_file, TIER_COLS,
+                             [vmc.cost, FEE_RATE, TAX_RATE])
+    if tiers.empty or not {dctc.PFPN, NCF}.issubset(df.columns):
+        return df
+    logging.info('Calculating Agency Fee Tiers')
+    df = utl.data_to_type(df, float_col=[NCF, AGENCY_FEES, dctc.AGF])
+    for col in [AGENCY_FEES, dctc.AGF, TAXES]:
+        if col not in df.columns:
+            df[col] = 0.0
+    tiers = tiers.fillna({vmc.cost: np.inf, FEE_RATE: 0, TAX_RATE: 0})
+    on_total = tiers[FEE_ON] == ON_TOTAL
+    tiers.loc[on_total, FEE_RATE] /= 1 - tiers.loc[on_total, FEE_RATE]
+    for line, steps in tiers.groupby(LINE):
+        own = df[dctc.PFPN] == line
+        daily = df[own].groupby(vmc.date)[NCF].sum()
+        spent = daily.cumsum()
+        sizes = steps[vmc.cost].tolist()
+        for col, rate_col in [(dctc.AGF, FEE_RATE), (TAXES, TAX_RATE)]:
+            owed = [tier_cost(x, sizes, steps[rate_col])
+                    for x in (spent, spent - daily)]
+            rate = (owed[0] - owed[1]) / daily.replace(0, np.nan)
+            df.loc[own, col] = df.loc[own, vmc.date].map(rate).fillna(0)
+        df.loc[own, AGENCY_FEES] = df.loc[own, dctc.AGF] * df.loc[own, NCF]
+        df.loc[own, TAXES] *= df.loc[own, NCF]
+    return df
+
+
 def prog_fees_calculation(df):
     logging.info('Calculating {}'.format(PROG_FEES))
     if dctc.PGF not in df.columns:
@@ -319,10 +474,10 @@ def total_cost_calculation(df):
         return df
     df = utl.data_to_type(df, float_col=[NCF, AGENCY_FEES, vmc.AD_COST,
                                          vmc.dcm_service_fee, vmc.REP_COST,
-                                         vmc.VER_COST, PROG_FEES])
+                                         vmc.VER_COST, PROG_FEES, TAXES])
     df[TOTAL_COST] = df[NCF] + df[AGENCY_FEES]
     cost_cols = [vmc.AD_COST, vmc.dcm_service_fee, vmc.REP_COST, vmc.VER_COST,
-                 PROG_FEES]
+                 PROG_FEES, TAXES]
     for col in cost_cols:
         if col in df.columns:
             df[TOTAL_COST] += df[col]
@@ -394,9 +549,11 @@ def calculate_cost(df):
         if col not in df.columns:
             df[col] = 0
     df = net_cost_calculation(df)
+    df = flat_cost_calculation(df)
     df = MetricCap().apply_all_caps(df)
     df = net_cost_final_calculation(df)
     df = agency_fees_calculation(df)
+    df = tiered_fees_calculation(df)
     df = prog_fees_calculation(df)
     df = total_cost_calculation(df)
     return df

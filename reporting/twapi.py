@@ -1,5 +1,4 @@
 import os
-import io
 import sys
 import ast
 import gzip
@@ -16,7 +15,6 @@ import reporting.vmcolumns as vmc
 import reporting.dictcolumns as dctc
 from selenium.webdriver.common.by import By
 from requests_oauthlib import OAuth1Session
-from requests.exceptions import ConnectionError
 
 def_fields = ['ENGAGEMENT', 'BILLING', 'VIDEO']
 conv_fields = ['MOBILE_CONVERSION', 'WEB_CONVERSION']
@@ -47,6 +45,10 @@ jsonidd = 'id_data'
 jsonst = 'start_time'
 jsonet = 'end_time'
 jsontz = 'timezone'
+
+retry_codes = (429, 500, 502, 503, 504)
+status_batch = 20
+status_wait = 600
 
 colnamedic = {'billed_charge_local_micro': 'Spend',
               'campaign': 'Campaign name',
@@ -118,6 +120,7 @@ class TwApi(object):
         self.usernames = None
         self.utc_days = False
         self.async_requests = []
+        self.last_progress = None
         self.v = 12
         self.pw_sheet_id = '18dt84mxha8fAVuhTxMaGcaMBHwf0_mhTS7q7XMadg2o'
 
@@ -131,6 +134,7 @@ class TwApi(object):
         self.promoted_account_id_dict = None
         self.tweet_dict = None
         self.async_requests = []
+        self.last_progress = None
 
     def input_config(self, config):
         logging.info('Loading Twitter config file: {}.'.format(config))
@@ -234,50 +238,38 @@ class TwApi(object):
             return False
         return r.status_code == 200
 
-    def make_request(self, url, params=None, method='GET'):
-        self.get_client()
-        r = None
-        for _ in range(5):
-            if not params:
-                params = {}
-            try:
-                r = self.client.request(method=method, url=url, params=params)
-                if r:
-                    break
-            except ConnectionError as e:
-                logging.warning('Connection error retrying. \n: {}'.format(e))
-                time.sleep(5)
-        if not r:
-            logging.error('Could not get response.')
-        return r
-
     def raw_request(self, url, resp_key=None, params=None, method='GET'):
-        data = None
-        for _ in range(5):
-            retry = True
-            r = self.make_request(url=url, params=params, method=method)
+        """The JSON of one X request. Five tries, or a stalled pull, end in
+        the last error, and an error a retry cannot fix ends it at once."""
+        self.get_client()
+        for attempt in range(5):
             try:
+                r = self.client.request(method=method, url=url,
+                                        params=params or {},
+                                        timeout=utl.REQUEST_TIMEOUT)
+                r.raise_for_status()
                 data = r.json()
-                retry = False
-            except IOError:
-                logging.warning('IOError.  Retrying in 5s.')
-            except ValueError:
-                logging.warning('ValueError.  Retrying in 5s.')
-            if resp_key and resp_key not in data:
-                logging.warning('{} not in response, retrying. '
-                                ' {}'.format(resp_key, data))
-                retry = True
-            if retry:
-                time.sleep(5)
+            except requests.exceptions.RequestException as e:
+                if e.response is not None and (
+                        e.response.status_code not in retry_codes):
+                    raise
+                error = e
             else:
-                break
-        if not data:
-            logging.error('Request returned blank.')
-        return data
+                if isinstance(data, list) and not resp_key:
+                    return data
+                if (isinstance(data, dict) and not data.get('errors')
+                        and (not resp_key or data.get(resp_key) is not None)):
+                    return data
+                error = requests.exceptions.RequestException(
+                    'X did not return the requested report data.')
+            if attempt == 4 or self.is_stalled():
+                raise error
+            logging.warning(f'X request failed; retrying: {error}')
+            time.sleep(5)
 
     def get_id_dict(self, url, params, eid, name, parent, sd=None,
                     ad_name=None):
-        data = self.raw_request(url, params=params)
+        data = self.raw_request(url, resp_key=jsondata, params=params)
         if sd:
             et = 'end_time'
             week_fmt = '%Y-%m-%dT%H:%M:%SZ'
@@ -353,7 +345,8 @@ class TwApi(object):
                          sd, params):
         if 'next_cursor' in data and data['next_cursor']:
             params['cursor'] = data['next_cursor']
-            data = self.raw_request(first_url, params=params)
+            data = self.raw_request(
+                first_url, resp_key=jsondata, params=params)
             for x in data['data']:
                 if sd:
                     if (x['end_time'] and dt.datetime.strptime(
@@ -439,23 +432,30 @@ class TwApi(object):
         return url, params
 
     def get_data(self, sd=None, ed=None, fields=None, async_request=True):
+        """The report, or an empty df when any part of it cannot be read, so
+        the last saved file is kept."""
         self.reset_dicts()
         sd, ed, fields = self.get_data_default_check(sd, ed, fields)
         sd, ed = self.get_date_info(sd, ed)
-        if self.usernames:
-            self.df = self.get_user_stats(usernames=self.usernames)
-            self.df[coldate] = dt.date.today()
-            return self.df
-        if not self.account_id:
-            return self.df
-        self.df = self.get_df_for_all_dates(sd, ed, fields,
-                                            async_request=async_request)
-        if async_request:
-            self.get_df_for_all_async_requests()
-        if not self.df.empty:
-            self.df = self.add_parents(self.df)
-            self.df = self.rename_cols()
-            self.df = self.df.drop_duplicates()
+        try:
+            if self.usernames:
+                self.df = self.get_user_stats(usernames=self.usernames)
+                self.df[coldate] = dt.date.today()
+                return self.df
+            if not self.account_id:
+                return self.df
+            self.df = self.get_df_for_all_dates(
+                sd, ed, fields, async_request=async_request)
+            if async_request:
+                self.get_df_for_all_async_requests()
+            if not self.df.empty:
+                self.df = self.add_parents(self.df)
+                self.df = self.rename_cols()
+                self.df = self.df.drop_duplicates()
+        except requests.exceptions.RequestException as error:
+            logging.error(f'X report incomplete; keeping the last saved data. '
+                          f'Try the pull again. {error}')
+            self.df = pd.DataFrame()
         return self.df
 
     def get_df_for_all_dates(self, sd, ed, fields, async_request=False):
@@ -526,22 +526,23 @@ class TwApi(object):
     def make_request_for_date_asynchronous(self, ids, fields, sd, ed,
                                            date, place, entity,
                                            times_requested=1):
-        twitter_request = TwitterAsyncRequests(
-            ids, fields, sd, ed, date, place, entity,
-            times_requested=times_requested)
         url, params = self.create_stats_url(
             fields, ids, sd, ed, entity=entity, placement=place,
             async_request=True)
-        for _ in range(5):
-            data = self.raw_request(url, params=params, method='POST')
-            if (data and 'data' in data and isinstance(data['data'], dict)
-                    and 'id' in data['data']):
-                twitter_request.data = data
-                self.async_requests.append(twitter_request)
-                break
-            else:
-                logging.warning('Response was incorrect: {}'.format(data))
-                time.sleep(5)
+        data = self.raw_request(url, jsondata, params, 'POST')
+        if not data[jsondata].get('id'):
+            raise requests.exceptions.RequestException(
+                'X could not create every report job.')
+        self.async_requests.append(TwitterAsyncRequests(
+            ids, fields, sd, ed, date, place, entity, data=data,
+            times_requested=times_requested))
+
+    def request_job_again(self, job):
+        """Swap a job X failed for a new one, once X has accepted it."""
+        self.make_request_for_date_asynchronous(
+            job.ids, job.fields, job.sd, job.ed, job.date, job.place,
+            job.entity, job.times_requested + 1)
+        self.async_requests.remove(job)
 
     def get_df_for_date(self, ids_lists, fields, sd, ed, date, place,
                         entity='PROMOTED_TWEET', async_request=False):
@@ -555,114 +556,94 @@ class TwApi(object):
                     ids, fields, sd, ed, date, place, entity, df)
         return df
 
-    def get_df_for_all_async_requests(self):
-        for _ in range(1000):
-            async_requests = [x for x in self.async_requests if not x.completed]
-            if async_requests:
-                time.sleep(10)
-                logging.info('{} jobs have not yet been completed.'.format(
-                    len(async_requests)))
-                async_requests = async_requests.copy()
-                self.df = self.check_all_async_request_ids(
-                    async_requests=async_requests)
-            else:
-                logging.info('All jobs completed returning df.')
-                return True
-        return False
+    def is_stalled(self):
+        """Whether no pending job has finished for ``status_wait`` seconds."""
+        return (self.last_progress is not None
+                and time.monotonic() - self.last_progress > status_wait)
 
-    def check_all_async_request_ids(self, async_requests=None):
+    def get_df_for_all_async_requests(self):
+        """Read every job into the df, or raise once the pull stalls."""
+        self.last_progress = time.monotonic()
+        while jobs := [x for x in self.async_requests if not x.completed]:
+            if self.is_stalled():
+                raise requests.exceptions.RequestException(
+                    f'{len(jobs)} X report jobs did not finish.')
+            time.sleep(10)
+            logging.info(f'{len(jobs)} jobs are still pending.')
+            self.check_all_async_request_ids(jobs)
+        logging.info('All jobs completed returning df.')
+
+    def check_all_async_request_ids(self, async_requests):
+        """Check jobs in small batches. Only a finished download counts as
+        progress, not a status reply."""
         url, params = self.create_stats_url(async_request=True)
         params['count'] = 1000
-        async_requests = [async_requests[x:x + 200]
-                          for x in range(0, len(async_requests), 200)]
-        for idx, async_request in enumerate(async_requests):
-            job_id = [x.data['data']['id'] for x in async_request]
-            logging.info('Checking job batch {} of {}'.format(
-                idx + 1, len(async_requests)))
-            params['job_ids'] = ','.join('{}'.format(x) for x in job_id)
-            data = self.raw_request(url=url, params=params, method='GET')
-            if not data:
-                logging.warning('Data returned None, retrying.')
+        for start in range(0, len(async_requests), status_batch):
+            if self.is_stalled():
+                return
+            jobs = {x.data[jsondata]['id']: x for x
+                    in async_requests[start:start + status_batch]}
+            logging.info(f'Checking {len(jobs)} jobs from {start + 1} '
+                         f'of {len(async_requests)}')
+            params = {**params, 'job_ids': ','.join(map(str, jobs))}
+            try:
+                data = self.raw_request(url, jsondata, params)
+            except requests.exceptions.RequestException as error:
+                logging.warning(f'X job status unavailable: {error}')
                 continue
-            if 'next_cursor' in data and data['next_cursor']:
-                logging.error('Cursor without pagination')
-            for d in data['data']:
-                current_request = [x for x in self.async_requests
-                                   if x.data['data']['id'] == d['id']][0]
-                needs_reset = current_request.check_for_reset()
+            for d in data[jsondata]:
+                job = jobs.pop(d['id'], None)
+                if job is None or self.is_stalled():
+                    continue
+                needs_reset = job.check_for_reset()
                 if d['status'] == 'SUCCESS':
-                    self.get_df_from_completed_job(d)
+                    if self.get_df_from_completed_job(job):
+                        self.last_progress = time.monotonic()
                 elif d['status'] == 'FAILED' or needs_reset:
                     logging.warning(
-                        'Job #{} has been attempted {} times and will be '
-                        'requested again.  Status: {}'.format(
-                            d['id'], current_request.attempts_processing,
-                            d['status']))
-                    self.make_request_for_date_asynchronous(
-                        current_request.ids, current_request.fields,
-                        current_request.sd, current_request.ed,
-                        current_request.date, current_request.place,
-                        current_request.entity,
-                        current_request.times_requested + 1)
-                    self.async_requests = [x for x in self.async_requests
-                                           if x.data['data']['id'] != d['id']]
-        return self.df
+                        f'Job #{d["id"]} has been attempted '
+                        f'{job.attempts_processing} times and will be '
+                        f'requested again.  Status: {d["status"]}')
+                    self.request_job_again(job)
 
-    def get_df_from_completed_job(self, d):
-        df = pd.DataFrame()
-        cur_job = [x for x in self.async_requests
-                   if x.data['data']['id'] == d['id']][0]
-        logging.debug('Job {} completed adding to df'.format(d['id']))
-        data_dl_url = (f'https://ads-api.x.com/12/accounts/{self.account_id}'
-                       f'/ad-export/api/v1/exports/{d['id']}/download')
+    def get_df_from_completed_job(self, job):
+        """Whether a job's export was read; one that was not stays pending
+        for the next check."""
+        job_id = job.data[jsondata]['id']
+        url = (f'https://ads-api.x.com/12/accounts/{self.account_id}'
+               f'/ad-export/api/v1/exports/{job_id}/download')
         try:
-            r = requests.get(data_dl_url, auth=self.client.auth,
+            r = requests.get(url, auth=self.client.auth,
                              timeout=utl.REQUEST_TIMEOUT)
-        except requests.exceptions.SSLError as e:
-            logging.warning('SSL error with job: {} Retrying.'
-                            'Error: {}'.format(d['id'], e))
+            r.raise_for_status()
+            data = json.loads(gzip.decompress(r.content))
+        except (OSError, EOFError, ValueError) as error:
+            logging.warning(f'X export {job_id} unavailable; '
+                            f'retrying: {error}')
             return False
-        if r.status_code in [429, 503, 504]:
-            logging.warning('{} code with job: {} Retrying.'.format(
-                r.status_code, d['id']))
+        if data.get(jsondata) == []:
+            job.completed = True
+            return True
+        df = pd.DataFrame()
+        if data.get(jsondata):
+            df = self.convert_response_to_df(data=data, date=job.date, df=df)
+        if not {'impressions', colspend}.issubset(df.columns):
+            logging.warning(f'X export {job_id} is incomplete; retrying.')
             return False
-        try:
-            zip_obj = gzip.GzipFile(
-                fileobj=io.BytesIO(r.content), mode='rb')
-            response_data = json.loads(zip_obj.read())
-        except (gzip.BadGzipFile, EOFError, ValueError) as e:
-            logging.warning('Malformed response with job: {} Retrying.'
-                            'Error: {}'.format(d['id'], e))
-            return False
-        df = self.convert_response_to_df(
-            data=response_data, date=cur_job.date, df=df)
         df = self.clean_df(df)
-        spend = pd.to_numeric(
-            df.get('billed_charge_local_micro'), errors='coerce').fillna(0)
-        imp = pd.to_numeric(
-            df.get('impressions'), errors='coerce').fillna(0)
-        has_imp_no_spend = ((imp > 0) & (spend <= 0)).any()
-        if has_imp_no_spend:
-            if cur_job.times_requested > 20:
-                logging.warning(f'Imps with no spend persisted after '
-                                f'20 attempts for job {d["id"]}.'
-                                ' Accepting data as-is.')
-            else:
-                msg = f'Imps no spend, re-requesting job id {d['id']}'
-                logging.warning(msg)
-                self.make_request_for_date_asynchronous(
-                    cur_job.ids, cur_job.fields,
-                    cur_job.sd, cur_job.ed,
-                    cur_job.date, cur_job.place,
-                    cur_job.entity,
-                    times_requested=cur_job.times_requested + 1
-                )
-                self.async_requests = [x for x in self.async_requests
-                                       if x.data['data']['id'] != d['id']]
+        imp, spend = (pd.to_numeric(df[col], errors='coerce').fillna(0)
+                      for col in ('impressions', colspend))
+        if ((imp > 0) & (spend <= 0)).any():
+            if job.times_requested <= 20:
+                logging.warning(f'Imps no spend, re-requesting job id '
+                                f'{job_id}')
+                self.request_job_again(job)
                 return False
+            logging.warning(f'Imps with no spend persisted after 20 attempts '
+                            f'for job {job_id}. Accepting data as-is.')
         self.df = pd.concat(
             [self.df, df], sort=True).reset_index(drop=True)
-        cur_job.completed = True
+        job.completed = True
         return True
 
     @staticmethod
@@ -813,11 +794,15 @@ class TwApi(object):
         return self.configfile
 
     def get_account_timezone(self):
+        """The account's time zone, False when this login cannot read the
+        account. An outage raises, so it never sets off a login search."""
         url, params = self.create_base_url()
-        data = self.raw_request(url, params=params)
-        if jsondata not in data:
-            logging.warning('Data not in response : {}'.format(data))
-            return False
+        try:
+            data = self.raw_request(url, resp_key=jsondata, params=params)
+        except requests.exceptions.HTTPError as error:
+            if error.response.status_code in (401, 403, 404):
+                return False
+            raise
         return data[jsondata][jsontz]
 
     @staticmethod

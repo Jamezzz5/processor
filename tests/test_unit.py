@@ -9,6 +9,8 @@ import yaml
 import types
 import colorsys
 import functools
+import gzip
+import itertools
 import socket
 import string
 import pytest
@@ -5188,6 +5190,102 @@ class TestCalc:
         assert df[cal.NC_PRE_CAP].tolist() == [300.0, 400.0]
         assert df[vmc.cost].tolist() == [300.0, 200.0]
 
+    @staticmethod
+    def _plan_and_delivery(plan, delivery):
+        """Output rows the way the loop leaves them: one plan row for each
+        line with no vendor key, then ``(line, day, cost, imps)`` rows."""
+        first = pd.Timestamp(2026, 3, 1)
+        rows = [(line, first, 0.0, net, np.nan, np.nan)
+                for line, net in plan.items()]
+        rows += [(line, pd.Timestamp(2026, 3, day), cost, np.nan, imps, 'API')
+                 for line, day, cost, imps in delivery]
+        return pd.DataFrame(rows, columns=[
+            dctc.PFPN, vmc.date, vmc.cost, dctc.PNC, vmc.impressions,
+            vmc.vendorkey])
+
+    @staticmethod
+    def _config(tmp_path, monkeypatch, file_name, cols, rows):
+        monkeypatch.chdir(tmp_path)
+        os.makedirs(utl.config_path, exist_ok=True)
+        path = os.path.join(utl.config_path, file_name)
+        pd.DataFrame(rows, columns=cols).to_csv(path, index=False)
+        return path
+
+    def _flat_days(self, net, day):
+        """The daily costs of a flat line planned at ``net`` as a run on
+        March ``day`` sees them, a list for each day's rows."""
+        df = cal.flat_cost_calculation(self._plan_and_delivery(
+            {'tv': net, 'web': 9.0},
+            [('tv', 1, 7.0, 300), ('tv', 1, 0.0, 100), ('web', 13, 5.0, 10)]),
+            dt.date(2026, 3, day))
+        assert df[dctc.PNC].sum() == net + 9
+        assert df.loc[df[dctc.PFPN] == 'web', vmc.cost].sum() == 5
+        tv = df[(df[dctc.PFPN] == 'tv') & (df[vmc.cost] > 0)]
+        assert tv[vmc.impressions].sum() == 400
+        return tv.groupby(vmc.date)[vmc.cost].agg(list).tolist()
+
+    def test_flat_cost_follows_the_plan(self, tmp_path, monkeypatch):
+        """A flat line costs the same each day, shared over the rows it
+        delivered. Money added to the plan lands on the days left, the days
+        behind keep their cost, and the line ends on its budget."""
+        path = self._config(
+            tmp_path, monkeypatch, cal.flat_cost_file, cal.FLAT_COLS,
+            [['tv', '2026-03-01', '2026-03-15', 75000]])
+        daily = self._flat_days
+        assert daily(75000, 3) == [[3750, 1250]] + [[5000]] * 2
+        assert daily(75000, 13)[-1] == [5000]
+        assert len(daily(75000, 13)) == 13
+        assert len(pd.read_csv(path)) == 1
+        for _ in range(2):
+            costs = daily(100000, 12)
+            assert costs[1:] == [[5000]] * 10 + [[11250]]
+            assert len(pd.read_csv(path)) == 2
+        assert sum(map(sum, daily(100000, 28))) == 100000
+        assert sum(map(sum, daily(60000, 14))) == 77500
+
+    def test_flat_cost_left_alone(self, tmp_path, monkeypatch):
+        """No file, a line nobody planned and a plan cut below what is
+        spent never raise or charge a day less than nothing."""
+        monkeypatch.chdir(tmp_path)
+        df = self._plan_and_delivery({'tv': 90.0}, [('tv', 1, 7.0, 3)])
+        assert cal.flat_cost_calculation(df) is df
+        self._config(tmp_path, monkeypatch, cal.flat_cost_file, cal.FLAT_COLS,
+                     [['gone', '2026-03-01', '2026-03-02', 5],
+                      ['tv', '2026-03-01', '2026-03-09', 900],
+                      ['tv', '2026-03-09', '', 1]])
+        df = cal.flat_cost_calculation(df, dt.date(2026, 3, 8))
+        assert df[vmc.cost].min() >= 0
+        assert df[vmc.cost].sum() == 700
+
+    def test_fee_tiers_split_the_day_that_crosses(self, tmp_path,
+                                                  monkeypatch):
+        """A day that crosses a tier pays each rate on its own part, the tax
+        stays out of the fee, and both count in the total cost."""
+        self._config(
+            tmp_path, monkeypatch, cal.fee_tier_file, cal.TIER_COLS,
+            [['kz', 2200, .09, cal.ON_TOTAL, ''],
+             ['kz', 4140, .08, cal.ON_TOTAL, .02],
+             ['kz', '', .07, cal.ON_TOTAL, .02],
+             ['net', '', .1, cal.ON_NET, '']])
+        df = self._plan_and_delivery(
+            {'kz': 9000.0, 'net': 50.0, 'other': 50.0},
+            [('kz', 1, 2003.85, 1), ('kz', 2, 300.0, 1), ('kz', 2, 75.0, 1),
+             ('kz', 3, 5000.0, 1), ('net', 1, 40.0, 1), ('other', 1, 9.0, 1)])
+        df = cal.calculate_cost(df)
+        by_day = df.groupby([dctc.PFPN, vmc.date])[
+            [cal.AGENCY_FEES, cal.TAXES]].sum().round(4).values.tolist()
+        nine, eight, seven = (x / (100 - x) for x in (9, 8, 7))
+        past = 2003.85 + 375 + 5000 - 6340
+        assert by_day == [[round(x, 4) for x in pair] for pair in [
+            (2003.85 * nine, 0),
+            (196.15 * nine + 178.85 * eight, 178.85 * .02),
+            ((5000 - past) * eight + past * seven, 100),
+            (4, 0), (0, 0)]]
+        crossing = df[df[vmc.cost].isin([300, 75])][cal.AGENCY_FEES].tolist()
+        assert crossing[0] == pytest.approx(crossing[1] * 4)
+        assert df[cal.TOTAL_COST].sum() == pytest.approx(
+            df[[cal.NCF, cal.AGENCY_FEES, cal.TAXES]].sum().sum())
+
     def test_net_plan_comp_string_uncapped(self):
         for flags in (['True', ''], [True, False]):
             df = pd.DataFrame({dctc.PFPN: ['a', 'b'],
@@ -7484,24 +7582,18 @@ class TestGamesDb:
         been restarted — with nothing anywhere saying why."""
         monkeypatch.setattr(gdb, '_ssm_cache', {})
         monkeypatch.setattr(gdb, '_ssm_errors', {})
-        calls = []
-
-        def deny(*args, **kwargs):
-            calls.append(1)
-            raise PermissionError('AccessDenied')
-
-        fake_boto3 = types.ModuleType('boto3')
-        fake_boto3.client = deny
+        fake_boto3 = Mock()
+        fake_boto3.client.side_effect = PermissionError('AccessDenied')
         monkeypatch.setitem(sys.modules, 'boto3', fake_boto3)
         assert gdb._ssm_config('steamdbconfig.json', now=0) is None
         assert 'AccessDenied' in gdb.ssm_error('steamdbconfig.json')
         # Inside the window the remembered failure answers.
         assert gdb._ssm_config('steamdbconfig.json', now=10) is None
-        assert len(calls) == 1
+        assert fake_boto3.client.call_count == 1
         # Past it, the fix gets a chance to take.
         assert gdb._ssm_config(
             'steamdbconfig.json', now=gdb.SSM_RETRY_SECONDS + 1) is None
-        assert len(calls) == 2
+        assert fake_boto3.client.call_count == 2
 
 
 class TestNzApi:
@@ -7728,62 +7820,34 @@ class TestDbApiCampaignFilter:
         tdf = api.filter_df_on_campaign()
         assert tdf[dbapi.DbApi.campaign_id_col].tolist() == ['111']
 
-    def test_get_data_retries_without_id_filter(self, monkeypatch):
-        """An id the api cannot match empties the report, so the retry has
-        to drop the api filter and reach the campaign name instead."""
-        api = self.get_api('36314869')
-        # get_data pulls reach too, which is not under test here.
+    @staticmethod
+    def _report(api, pulls, *_):
+        """A report that is empty while the api filters on a campaign id."""
+        pulls.append(list(api.campaign_ids))
+        api.query_id = None if api.report_id else 'q1'
+        api.df = (pd.DataFrame() if api.campaign_ids
+                  else TestDbApiCampaignFilter.get_df())
+        return api.df
+
+    @pytest.mark.parametrize('campaign, report_id, pulls, found', [
+        ('36314869', None, [['36314869'], []], ['111']),
+        ('99999999', None, [['99999999'], []], []),
+        ('36314869', 'r1', [['36314869']], [])])
+    def test_an_empty_report_is_pulled_once_more_without_the_id(
+            self, monkeypatch, campaign, report_id, pulls, found):
+        """The retry reaches the campaign by name and never reports the
+        advertiser's other ones. A report named in the config carries no
+        filter, so it is not pulled twice."""
+        api, asked = self.get_api(campaign), []
+        api.report_id = report_id or api.report_id
         monkeypatch.setattr(api, 'request_reach',
-                            lambda sd, ed: pd.DataFrame())
-        pulls = []
-
-        def fake_get_report_df(sd, ed, fields):
-            pulls.append(list(api.campaign_ids))
-            api.query_id = 'q1'
-            api.df = (pd.DataFrame() if api.campaign_ids
-                      else TestDbApiCampaignFilter.get_df())
-            return api.df
-
-        monkeypatch.setattr(api, 'get_report_df', fake_get_report_df)
+                            Mock(return_value=pd.DataFrame()))
+        monkeypatch.setattr(api, 'get_report_df',
+                            functools.partial(self._report, api, asked))
         df = api.get_data()
-        assert pulls == [['36314869'], []]
-        assert df[dbapi.DbApi.campaign_id_col].tolist() == ['111']
-
-    def test_get_data_retry_no_match_returns_empty(self, monkeypatch):
-        """The retry holds every campaign the advertiser ran, so a filter
-        that still matches nothing must not report all of them."""
-        api = self.get_api('99999999')
-        # get_data pulls reach too, which is not under test here.
-        monkeypatch.setattr(api, 'request_reach',
-                            lambda sd, ed: pd.DataFrame())
-
-        def fake_get_report_df(sd, ed, fields):
-            api.query_id = 'q1'
-            api.df = (pd.DataFrame() if api.campaign_ids
-                      else TestDbApiCampaignFilter.get_df())
-            return api.df
-
-        monkeypatch.setattr(api, 'get_report_df', fake_get_report_df)
-        assert api.get_data().empty
-
-    def test_get_data_no_retry_on_config_report(self, monkeypatch):
-        """A report id from the config never carried the filter, so an
-        empty report is real and must not cost a second pull."""
-        api = self.get_api('36314869')
-        # get_data pulls reach too, which is not under test here.
-        monkeypatch.setattr(api, 'request_reach',
-                            lambda sd, ed: pd.DataFrame())
-        api.report_id = 'r1'
-        pulls = []
-
-        def fake_get_report_df(sd, ed, fields):
-            pulls.append(list(api.campaign_ids))
-            api.df = pd.DataFrame()
-            return api.df
-
-        monkeypatch.setattr(api, 'get_report_df', fake_get_report_df)
-        api.get_data()
-        assert len(pulls) == 1
+        assert asked == pulls
+        assert df.get(dbapi.DbApi.campaign_id_col,
+                      pd.Series()).tolist() == found
 
     def test_filter_df_multiple_names(self):
         api = self.get_api('GameA, GameB')
@@ -8256,6 +8320,113 @@ class TestDcApiPathToConversion:
         assert sent == []
 
 
+def _x_job(job_id):
+    return twapi.TwitterAsyncRequests(
+        ['ad'], ['BILLING'], '', '', dt.datetime(2026, 3, 8),
+        'ALL_ON_TWITTER', 'PROMOTED_TWEET', data={'data': {'id': job_id}})
+
+
+def _response(status, content=b''):
+    response = requests.Response()
+    response.status_code, response._content = status, content
+    return response
+
+
+class TestTwitterRequests:
+    @pytest.fixture
+    def api(self, monkeypatch):
+        monkeypatch.setattr(twapi.time, 'sleep', Mock())
+        api = twapi.TwApi()
+        api.account_id, api.client = 'account', Mock()
+        for step in ('get_client', 'reset_dicts'):
+            monkeypatch.setattr(api, step, Mock())
+        return api
+
+    @pytest.mark.parametrize('reply, attempts', [
+        (requests.exceptions.ConnectionError('offline'), 5),
+        (_response(403), 1), (_response(503), 5),
+        (_response(200, b'<html>Unavailable</html>'), 5),
+        (_response(200, b'{"errors": ["unavailable"]}'), 5)])
+    def test_request_failures_are_bounded(self, api, reply, attempts):
+        """An outage ends in an error the pull can catch, a refusal at
+        once."""
+        api.client.request.side_effect = [reply] * attempts
+        with pytest.raises(requests.exceptions.RequestException):
+            api.raw_request('https://example.test/stats', resp_key='data')
+        assert api.client.request.call_count == attempts
+
+    @pytest.mark.parametrize('status', [403, 503])
+    def test_an_outage_never_searches_for_a_login(self, api, monkeypatch,
+                                                  status):
+        """Only a refused account tries the other saved logins."""
+        search = Mock(return_value=False)
+        monkeypatch.setattr(api, 'find_account', search)
+        api.client.request.return_value = _response(status)
+        day = dt.datetime(2026, 3, 8)
+        assert api.get_data(day, day).empty
+        assert search.called == (status == 403)
+
+    @pytest.mark.parametrize('reply', [
+        [], [{'id': '0', 'status': 'PROCESSING'}],
+        requests.exceptions.Timeout('slow status check')])
+    def test_a_stalled_pull_returns_no_partial_rows(self, api, monkeypatch,
+                                                    reply):
+        """Jobs are checked 20 at a time, and one that never finishes ends
+        the pull with nothing to save over the last file."""
+        api.async_requests = [_x_job(str(job)) for job in range(45)]
+        failed = isinstance(reply, Exception)
+        status = Mock(return_value={'data': reply},
+                      side_effect=reply if failed else None)
+        monkeypatch.setattr(api, 'raw_request', status)
+        monkeypatch.setattr(api, 'get_df_for_all_dates', Mock(
+            return_value=pd.DataFrame({'id': ['partial']})))
+        monkeypatch.setattr(twapi.time, 'monotonic',
+                            itertools.count(0, 50).__next__)
+        day = dt.datetime(2026, 3, 8)
+        assert api.get_data(day, day).empty
+        assert [len(call.args[2]['job_ids'].split(','))
+                for call in status.call_args_list[:3]] == [20, 20, 5]
+
+    def test_a_failed_job_is_asked_for_again(self, api, monkeypatch):
+        """The new job takes the old one's place only once X accepts it."""
+        failed = {'data': [{'id': 'old', 'status': 'FAILED'}]}
+        monkeypatch.setattr(api, 'raw_request', Mock(side_effect=[
+            failed, {'data': {}}, failed, {'data': {'id': 'new'}}]))
+        old = _x_job('old')
+        api.async_requests = [old]
+        with pytest.raises(requests.exceptions.RequestException):
+            api.check_all_async_request_ids([old])
+        assert api.async_requests == [old]
+        api.check_all_async_request_ids([old])
+        assert [(job.data['data']['id'], job.times_requested)
+                for job in api.async_requests] == [('new', 2)]
+
+    @pytest.mark.parametrize('rows', [[], [{'id': 'ad', 'id_data': [
+        {'metrics': {'impressions': [12],
+                     'billed_charge_local_micro': [1000000]}}]}]])
+    def test_a_job_waits_for_its_whole_export(self, api, monkeypatch, rows):
+        """An export that is down, garbled or missing its metrics is asked
+        for again, and a whole one is read once, empty or not."""
+        partial = [{'id': 'ad', 'id_data': []}]
+        bodies = [{'errors': ['down']}, {'data': None}, {'data': partial},
+                  {'data': rows}]
+        download = Mock(side_effect=[
+            requests.exceptions.Timeout('slow'), _response(502),
+            _response(200, b'Unavailable'),
+            *(_response(200, gzip.compress(json.dumps(body).encode()))
+              for body in bodies)])
+        monkeypatch.setattr(twapi.requests, 'get', download)
+        monkeypatch.setattr(api, 'raw_request', Mock(return_value={
+            'data': [{'id': 'job', 'status': 'SUCCESS'}]}))
+        api.async_requests = [_x_job('job')]
+        api.get_df_for_all_async_requests()
+        assert download.call_count == 7
+        assert len(api.df) == len(rows)
+        if rows:
+            assert api.df['impressions'].tolist() == [12]
+            assert api.df['billed_charge_local_micro'].tolist() == [1]
+
+
 class TestApiReachRows:
     """Every reach-capable adapter hands the import the same reach rows:
     measures suffixed per report, whole range rows dated to the range
@@ -8416,9 +8587,9 @@ class TestApiReachRows:
         monkeypatch.setattr(api, 'loop_through_dates_for_df',
                             lambda timezone, **kwargs: zones.append(timezone))
         api.adid_dict = api.promoted_account_id_dict = api.mcid_dict = {}
-        for asked_fields in (None, [utl.utc_field]):
+        for asked_fields in (None, [utl.utc_field], None):
             api.get_data(day, day, asked_fields, async_request=False)
-        assert zones == ['America/New_York'] * 3 + ['UTC'] * 3
+        assert zones[::3] == ['America/New_York', 'UTC', 'America/New_York']
 
     def test_x_utc_day_adds_up_its_hours(self):
         """X refuses a UTC day at day granularity unless the account is on
