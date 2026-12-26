@@ -5339,6 +5339,35 @@ class TestAnalyze:
             'API_Rawfile_Twitch', 'API_RawfilePlaystation_PSN',
             'API_GoogleSheets_Fees']
 
+    def test_daily_delivery_missing_plan_col_returns_empty(self, tmp_path,
+                                                          monkeypatch, caplog):
+        """A plan net file without a matrix plan name column used to
+        crash the run with a KeyError instead of skipping the table."""
+        matrix = Mock()
+        matrix.vendor_set.return_value = {
+            vmc.fullplacename: [dctc.COU],
+            vmc.filenamedict: str(tmp_path / dctc.PFN),
+        }
+        pd.DataFrame({dctc.FPN: ['Acme'], dctc.PNC: [
+            100.0], dctc.UNC: [True]}).to_csv(
+            tmp_path / dctc.PFN, index=False)
+        analyze = az.Analyze(matrix=matrix)
+        start = pd.DataFrame(columns=[dctc.COU, dctc.SD])
+        end = pd.DataFrame(columns=[dctc.COU, dctc.ED])
+
+
+        monkeypatch.setattr(
+            analyze, 'get_start_end_dates',
+            lambda df, plan_names: (start, end))
+        check = az.GetDailyDelivery(analyze)
+        df = pd.DataFrame({dctc.COU: ['US'],
+                           vmc.date: [pd.Timestamp('2026-01-05')],
+                           cal.NCF: [50.0]})
+        with caplog.at_level(30):  # 30 == logging.WARNING
+            result = check.get_daily_delivery(df)
+        assert result == []
+        assert dctc.COU in caplog.text
+
     @staticmethod
     def get_rule_names():
         names = []
