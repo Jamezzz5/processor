@@ -9041,7 +9041,7 @@ class TestDictRelational:
             rel.read()
             assert 'repeating' not in caplog.text
         finally:
-            os.remove(rel.full_file_path)
+            rel.df.to_csv(rel.full_file_path, index=False)
 
     def test_blank_keys_are_never_added(self):
         rel = self.relation()
@@ -9062,7 +9062,7 @@ class TestDictRelational:
             assert keys.tolist() == ['Reddit', 'TikTok'], (
                 'a second run adds nothing')
         finally:
-            os.remove(rel.full_file_path)
+            rel.df.to_csv(rel.full_file_path, index=False)
 
 
 class TestTikApiAdIds:
