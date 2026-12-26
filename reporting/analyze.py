@@ -3663,6 +3663,12 @@ class AliChat(object):
     # is swallowed — telemetry never breaks the call it observes.
     telemetry_hook = None
 
+    class LLMStreamBudgetError(Exception):
+        """A streamed LLM response is still open after its wall-clock
+        budget; llm_request_generator catches it and ends the stream
+        with the terminal error sentinel instead of running into the
+        RQ job timeout."""
+
     def __init__(self, config_name='openai.json', config_path='reporting',
                  llm_url='', llm_model='', llm_instructions='',
                  previous_messages=None, transformer=None,
@@ -4002,10 +4008,19 @@ class AliChat(object):
         return tokens
 
     @staticmethod
-    def _parse_llm_stream_lines(r):
+    def _parse_llm_stream_lines(r, deadline=None):
         """Parse an SSE response's lines into delta dicts, skipping the
-        ``:`` comments llama-server sends as a long-prompt keep-alive."""
+        ``:`` comments llama-server sends as a long-prompt keep-alive.
+
+        ``deadline`` is a ``time.monotonic()`` bound on the whole
+        stream: a line arriving at or after it raises
+        LLMStreamBudgetError, because the per-read inactivity
+        timeout cannot catch a server that keeps the stream alive
+        with keep-alive comments or dribbled bytes."""
         for raw_line in r.iter_lines(decode_unicode=True):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise AliChat.LLMStreamBudgetError(
+                    'stream still open past the wall-clock budget')
             if not raw_line or raw_line.startswith(":"):
                 continue
             if raw_line.startswith("data: "):
@@ -4125,6 +4140,13 @@ class AliChat(object):
         (default 120s). Benchmarks on a CPU-offloaded box raise it —
         a 27k-token prompt can take minutes before the first delta.
 
+        A wall-clock budget (``LLM_STREAM_BUDGET`` seconds, default
+        1800, set far under the RQ job timeout) bounds the whole
+        stream: a server that keeps the connection alive with
+        keep-alive comments or dribbled bytes past the deadline ends
+        the stream with the terminal error sentinel as well, with the
+        partial deltas already yielded kept.
+
         A connect-phase failure (connection refused / timed out
         before any delta arrived) is retried once — nothing has
         streamed, so the request is safe to repeat. Once deltas
@@ -4141,6 +4163,9 @@ class AliChat(object):
         if read_timeout is None:
             read_timeout = int(
                 os.environ.get('LLM_STREAM_READ_TIMEOUT', '120') or 120)
+        stream_budget = int(
+            os.environ.get('LLM_STREAM_BUDGET', '1800') or 1800)
+        deadline = time.monotonic() + stream_budget
         attempts = 0
         error_detail = ''
         yielded = False
@@ -4160,7 +4185,8 @@ class AliChat(object):
                         error_detail = self._server_error_detail(r)
                         raise
                     r.encoding = 'utf-8'
-                    for delta in self._parse_llm_stream_lines(r):
+                    for delta in self._parse_llm_stream_lines(
+                            r, deadline):
                         if delta.get('type') == 'usage':
                             usage_info = delta.get('delta') or {}
                             continue
@@ -4174,6 +4200,16 @@ class AliChat(object):
                 self._log_llm_timing(
                     body, t0, t_first, delta_count, usage_info,
                     finish_reason)
+                return
+            except AliChat.LLMStreamBudgetError as exc:
+                reason = (f"{type(exc).__name__}: {exc} — "
+                          f"LLM_STREAM_BUDGET {stream_budget}s "
+                          f"exhausted")
+                logging.warning(f"LLM stream failed: {reason}")
+                yield {"type": "error", "delta": reason}
+                self._log_llm_timing(
+                    body, t0, t_first, delta_count, usage_info,
+                    finish_reason or 'error')
                 return
             except requests.exceptions.RequestException as exc:
                 retryable = isinstance(
