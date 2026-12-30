@@ -245,7 +245,7 @@ def import_read_csv(filename, path=None, file_check=True, error_bad='error',
         df = pd.concat(df, ignore_index=True, sort=True)
     if read_func is pd.read_csv:
         df = reset_implicit_index(df)
-    df = df.rename(columns=lambda x: x.strip())
+    df = df.rename(columns=lambda x: str(x).strip())
     return df
 
 
